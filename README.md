@@ -33,7 +33,7 @@ Voice/Text → LLM planner → Task manager → Nav2 / Vision / Motion → Mento
 | Chassis | Suspended tracked chassis with spring/damping suspension; all-metal anodized aluminum; 278 × 195 × 182 mm (L × W × H); 1.88 kg net |
 | Motors and encoders | Hall-coded DC geared motors with AB-phase incremental Hall-effect encoders for closed-loop wheel odometry |
 | Depth camera | Aurora 930 Pro RGB/IR/depth camera (`DEPTH_CAMERA_TYPE=aurora`) for point clouds and VSLAM |
-| LiDAR | Oradar MS200 360° ToF LiDAR (`LIDAR_TYPE=MS200`) for 2D SLAM and Nav2 obstacle clearance |
+| LiDAR | SCLiDAR (`M1CT_D2` / `LIDAR_TYPE=sclidar`, compatible with Oradar MS200) 360° LiDAR for 2D SLAM and Nav2 obstacle clearance |
 | Battery | 7.4 V 2S, 2200 mAh, 10C battery with built-in protective plate/BMS; approximately 60 minutes rated active runtime |
 | Storage | 64 GB TF/microSD card |
 | Networking | Dual-band Wi-Fi and Ethernet |
@@ -77,7 +77,7 @@ On the MentorPi Raspberry Pi 5 host, ROS 2 Humble runs inside the **`MentorPi`**
 1. **Environment configuration (`.typerc` & `.robotrc`):**
    When opening a shell inside the container, `.zshrc` sources `.robotrc` and `.typerc`, which configure:
    - `MACHINE_TYPE=MentorPi_Tank`
-   - `LIDAR_TYPE=MS200`
+   - `LIDAR_TYPE=sclidar`
    - `DEPTH_CAMERA_TYPE=aurora`
    - ROS 2 Humble (`/opt/ros/humble/setup.sh`), prebuilt vendor SDKs (`/home/ubuntu/third_party_ros2/third_party_ws/install/local_setup.*`), and this workspace (`/home/ubuntu/ros2_ws/install/local_setup.*`).
 

@@ -3,8 +3,8 @@
 # 当前版本
 export VERSION="|V2.0.1|2026-08-22|"
 
-# 雷达类型：A1/A2/C1/G4/S2L/LD14P/MS200
-export LIDAR_TYPE=MS200
+# 雷达类型：A1/A2/C1/G4/S2L/LD14P/MS200/sclidar
+export LIDAR_TYPE=sclidar
 
 # 深度摄像头类型：AstraPro/AstraProPlus/None
 export DEPTH_CAMERA_TYPE=aurora
