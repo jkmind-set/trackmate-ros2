@@ -28,14 +28,15 @@ Voice/Text → LLM planner → Task manager → Nav2 / Vision / Motion → Mento
 
 | Component | Hardware |
 | --- | --- |
-| Primary host | Raspberry Pi 5 motherboard, arm64; 4 GB or 16 GB configuration |
+| Primary host | Raspberry Pi 5 motherboard, arm64, 16 GB RAM (Debian Bookworm / Raspberry Pi OS, kernel `6.12.119+rpt-rpi-2712`, Sep 2026 NVMe-first EEPROM `BOOT_ORDER=0xf416`) |
 | Robot controller | RRCLite STM32 controller for real-time PID motor drive, low-level sensing, and power management |
 | Chassis | Suspended tracked chassis with spring/damping suspension; all-metal anodized aluminum; 278 × 195 × 182 mm (L × W × H); 1.88 kg net |
 | Motors and encoders | Hall-coded DC geared motors with AB-phase incremental Hall-effect encoders for closed-loop wheel odometry |
 | Depth camera | Aurora 930 Pro RGB/IR/depth camera (`DEPTH_CAMERA_TYPE=aurora`) for point clouds and VSLAM |
-| LiDAR | SCLiDAR (`M1CT_D2` / `LIDAR_TYPE=sclidar`, compatible with Oradar MS200) 360° LiDAR for 2D SLAM and Nav2 obstacle clearance |
-| Battery | 7.4 V 2S, 2200 mAh, 10C battery with built-in protective plate/BMS; approximately 60 minutes rated active runtime |
-| Storage | 64 GB TF/microSD card |
+| LiDAR | SCLiDAR (`M1CT_D2` / `LIDAR_TYPE=sclidar`, compatible with Oradar MS200) 360° LiDAR (~10 Hz on `/scan_raw`) for 2D SLAM and Nav2 obstacle clearance |
+| Voice / Audio | WonderEcho USB voice recognition & audio module (`/dev/ttyUSB1` + USB audio) |
+| Battery | Upgraded 7.4 V 2S, 5000 mAh LiPo battery with BMS (`6.90 V` cutoff – `8.40 V` full charge; ~2+ hours active runtime, upgraded from stock 2200 mAh) |
+| Storage | Lexar NM610 PRO 500 GB NVMe SSD (standalone PCIe boot, microSD removed) |
 | Networking | Dual-band Wi-Fi and Ethernet |
 | Control interfaces | WonderROS iOS/Android app, gamepad/handle, and PC remote desktop, VNC, RViz2, or SSH |
 | Product software | Raspberry Pi OS or Ubuntu 22.04 LTS host running the `MentorPi` ROS 2 Humble Docker container |
@@ -51,7 +52,7 @@ This repository is the `/home/ubuntu/ros2_ws` workspace containing **17 ROS 2 pa
 | Package | Path | Description |
 | --- | --- | --- |
 | `bringup` | `src/bringup` | System startup launch files, hardware bringup (`bringup.launch.py`), and auto-start scripts |
-| `peripherals` | `src/peripherals` | Launch files and nodes for LiDAR (`MS200`), Depth Camera (`aurora`), IMU, joystick, and keyboard teleop |
+| `peripherals` | `src/peripherals` | Launch files and nodes for LiDAR (`sclidar` / `MS200`), Depth Camera (`aurora`), IMU, joystick, and keyboard teleop |
 | `controller` | `src/driver/controller` | Chassis kinematics, odometry publisher (`odom_publisher_node`), EKF localization (`ekf.yaml`), and `rf2o` laser odometry |
 | `ros_robot_controller` | `src/driver/ros_robot_controller` | Serial driver interface to the RRCLite STM32 controller board (motors, encoders, IMU, buzzer, LED, battery) |
 | `ros_robot_controller_msgs` | `src/driver/ros_robot_controller_msgs` | Custom ROS 2 messages and services for the RRCLite STM32 board |
@@ -95,6 +96,19 @@ On the MentorPi Raspberry Pi 5 host, ROS 2 Humble runs inside the **`MentorPi`**
 
 ## Quick Start & Launch Commands
 
+### Verify Bringup & Sensor Health
+Inside the `MentorPi` container (`docker exec -it -u ubuntu -w /home/ubuntu/ros2_ws MentorPi zsh`):
+```bash
+# List active ROS 2 bringup nodes (~25 nodes)
+ros2 node list
+
+# Read battery voltage in mV (2S LiPo: 6900 mV = 0%, 8400 mV = 100%)
+ros2 topic echo --once /ros_robot_controller/battery
+
+# Verify LiDAR scan stream (~10 Hz)
+ros2 topic hz /scan_raw
+```
+
 Before launching individual demos on the robot, stop the background auto-start bringup service inside the container if it is running:
 ```bash
 ~/.stop_ros.sh
@@ -108,7 +122,7 @@ ros2 launch peripherals teleop_key_control.launch.py
 # Aurora 930 Pro depth camera
 ros2 launch peripherals depth_camera.launch.py
 
-# Oradar MS200 LiDAR viewer
+# SCLiDAR (M1CT_D2) LiDAR viewer
 ros2 launch peripherals lidar_view.launch.py
 
 # IMU viewer
