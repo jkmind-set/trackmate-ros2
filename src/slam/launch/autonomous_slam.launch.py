@@ -1,0 +1,206 @@
+import os
+from ament_index_python.packages import get_package_share_directory
+
+from launch import LaunchDescription, LaunchService
+from launch.actions import (
+    DeclareLaunchArgument,
+    GroupAction,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    SetEnvironmentVariable,
+    TimerAction,
+)
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import LoadComposableNodes, Node, PushRosNamespace
+from launch_ros.descriptions import ComposableNode
+
+
+def launch_setup(context):
+    compiled = os.environ.get('need_compile', 'False')
+    auto_start = LaunchConfiguration('auto_start', default='false').perform(context)
+    map_name = LaunchConfiguration('map_name', default='room_01').perform(context)
+    return_home = LaunchConfiguration('return_home', default='true').perform(context)
+    use_joy = LaunchConfiguration('use_joy', default='false').perform(context)
+    sim = LaunchConfiguration('sim', default='false').perform(context)
+    master_name = LaunchConfiguration('master_name', default=os.environ.get('MASTER', '/')).perform(context)
+    robot_name = LaunchConfiguration('robot_name', default=os.environ.get('HOST', '/')).perform(context)
+
+    if compiled == 'True':
+        slam_package_path = get_package_share_directory('slam')
+    else:
+        slam_package_path = '/home/ubuntu/ros2_ws/src/slam'
+
+    frame_prefix = '' if robot_name == '/' else f'{robot_name}/'
+    use_sim_time = 'true' if sim == 'true' else 'false'
+    map_frame = f'{frame_prefix}map'
+    odom_frame = f'{frame_prefix}odom'
+    base_frame = f'{frame_prefix}base_footprint'
+
+    nav2_params_file = os.path.join(slam_package_path, 'config/explore_nav2_params.yaml')
+    dwb_params_file = os.path.join(slam_package_path, 'config/explore_dwb_params.yaml')
+    maps_dir = os.path.join(slam_package_path, 'maps')
+
+    remappings = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
+    lifecycle_nodes = [
+        'controller_server',
+        'smoother_server',
+        'planner_server',
+        'behavior_server',
+        'bt_navigator',
+        'waypoint_follower',
+        'velocity_smoother',
+    ]
+
+    # 1. Hardware drivers (controller + odom + IMU + EKF + sclidar)
+    base_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(slam_package_path, 'launch/include/robot.launch.py')
+        ),
+        launch_arguments={
+            'sim': sim,
+            'use_joy': use_joy,
+            'master_name': master_name,
+            'robot_name': robot_name,
+        }.items(),
+    )
+
+    # 2. Online 2D SLAM (slam_toolbox)
+    slam_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(slam_package_path, 'launch/include/slam_base.launch.py')
+        ),
+        launch_arguments={
+            'use_sim_time': use_sim_time,
+            'map_frame': map_frame,
+            'odom_frame': odom_frame,
+            'base_frame': base_frame,
+            'scan_topic': f'{frame_prefix}scan_raw',
+            'enable_save': 'true',
+        }.items(),
+    )
+
+    # 3. Nav2 Navigation stack (without AMCL/map_server; uses live slam_toolbox /map + map->odom TF)
+    nav2_container = Node(
+        name='nav2_container',
+        package='rclcpp_components',
+        executable='component_container_isolated',
+        parameters=[nav2_params_file, {'autostart': True}],
+        arguments=['--ros-args', '--log-level', 'info'],
+        remappings=remappings,
+        output='screen',
+    )
+
+    nav2_nodes = LoadComposableNodes(
+        target_container='nav2_container',
+        composable_node_descriptions=[
+            ComposableNode(
+                package='nav2_controller',
+                plugin='nav2_controller::ControllerServer',
+                name='controller_server',
+                parameters=[nav2_params_file, dwb_params_file],
+                remappings=remappings + [('cmd_vel', 'cmd_vel_nav')],
+            ),
+            ComposableNode(
+                package='nav2_smoother',
+                plugin='nav2_smoother::SmootherServer',
+                name='smoother_server',
+                parameters=[nav2_params_file],
+                remappings=remappings,
+            ),
+            ComposableNode(
+                package='nav2_planner',
+                plugin='nav2_planner::PlannerServer',
+                name='planner_server',
+                parameters=[nav2_params_file],
+                remappings=remappings,
+            ),
+            ComposableNode(
+                package='nav2_behaviors',
+                plugin='behavior_server::BehaviorServer',
+                name='behavior_server',
+                parameters=[nav2_params_file],
+                remappings=remappings,
+            ),
+            ComposableNode(
+                package='nav2_bt_navigator',
+                plugin='nav2_bt_navigator::BtNavigator',
+                name='bt_navigator',
+                parameters=[nav2_params_file],
+                remappings=remappings,
+            ),
+            ComposableNode(
+                package='nav2_waypoint_follower',
+                plugin='nav2_waypoint_follower::WaypointFollower',
+                name='waypoint_follower',
+                parameters=[nav2_params_file],
+                remappings=remappings,
+            ),
+            ComposableNode(
+                package='nav2_velocity_smoother',
+                plugin='nav2_velocity_smoother::VelocitySmoother',
+                name='velocity_smoother',
+                parameters=[nav2_params_file],
+                remappings=remappings + [('cmd_vel', 'cmd_vel_nav'), ('cmd_vel_smoothed', 'cmd_vel')],
+            ),
+            ComposableNode(
+                package='nav2_lifecycle_manager',
+                plugin='nav2_lifecycle_manager::LifecycleManager',
+                name='lifecycle_manager_navigation',
+                parameters=[{
+                    'use_sim_time': sim == 'true',
+                    'autostart': True,
+                    'node_names': lifecycle_nodes,
+                }],
+            ),
+        ],
+    )
+
+    # 4. Autonomous Frontier Explorer node
+    explorer_node = Node(
+        package='slam',
+        executable='frontier_explorer',
+        name='frontier_explorer',
+        output='screen',
+        parameters=[{
+            'auto_start': auto_start.lower() == 'true',
+            'map_name': map_name,
+            'maps_dir': maps_dir,
+            'return_home': return_home.lower() == 'true',
+            'map_frame': map_frame,
+            'base_frame': base_frame,
+        }],
+    )
+
+    bringup_group = GroupAction(
+        actions=[
+            SetEnvironmentVariable('RCUTILS_LOGGING_BUFFERED_STREAM', '1'),
+            PushRosNamespace(robot_name),
+            base_launch,
+            TimerAction(period=6.0, actions=[slam_launch]),
+            TimerAction(period=11.0, actions=[nav2_container, nav2_nodes]),
+            TimerAction(period=17.0, actions=[explorer_node]),
+        ]
+    )
+
+    return [
+        DeclareLaunchArgument('auto_start', default_value='false'),
+        DeclareLaunchArgument('map_name', default_value='room_01'),
+        DeclareLaunchArgument('return_home', default_value='true'),
+        DeclareLaunchArgument('use_joy', default_value='false'),
+        DeclareLaunchArgument('sim', default_value='false'),
+        DeclareLaunchArgument('master_name', default_value=master_name),
+        DeclareLaunchArgument('robot_name', default_value=robot_name),
+        bringup_group,
+    ]
+
+
+def generate_launch_description():
+    return LaunchDescription([OpaqueFunction(function=launch_setup)])
+
+
+if __name__ == '__main__':
+    ld = generate_launch_description()
+    ls = LaunchService()
+    ls.include_launch_description(ld)
+    ls.run()

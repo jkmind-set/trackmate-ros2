@@ -16,7 +16,7 @@ setup(
         (os.path.join('share', package_name, 'launch/include'), glob(os.path.join('launch/include', '*.*'))),
         (os.path.join('share', package_name, 'config'), glob(os.path.join('config', '*.*'))),
         (os.path.join('share', package_name, 'rviz'), glob(os.path.join('rviz', '*.*'))),
-        (os.path.join('share', package_name, 'maps'), glob(os.path.join('maps', '*.*'))),
+        (os.path.join('share', package_name, 'maps'), [f for f in glob(os.path.join('maps', '*.*')) if os.path.isfile(f)]),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -28,6 +28,7 @@ setup(
     entry_points={
         'console_scripts': [
             'map_save = slam.map_save:main',
+            'frontier_explorer = slam.frontier_explorer:main',
         ],
     },
 )
