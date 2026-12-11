@@ -178,8 +178,9 @@ def launch_setup(context):
             PushRosNamespace(robot_name),
             base_launch,
             TimerAction(period=6.0, actions=[slam_launch]),
-            TimerAction(period=11.0, actions=[nav2_container, nav2_nodes]),
-            TimerAction(period=17.0, actions=[explorer_node]),
+            TimerAction(period=9.0, actions=[nav2_container]),
+            TimerAction(period=12.0, actions=[nav2_nodes]),
+            TimerAction(period=18.0, actions=[explorer_node]),
         ]
     )
 

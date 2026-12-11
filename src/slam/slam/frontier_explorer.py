@@ -43,7 +43,7 @@ class FrontierExplorer(Node):
         self.declare_parameter('obstacle_clearance_m', 0.24)
         self.declare_parameter('min_goal_distance_m', 0.35)
         self.declare_parameter('blacklist_radius_m', 0.45)
-        self.declare_parameter('goal_timeout_sec', 45.0)
+        self.declare_parameter('goal_timeout_sec', 60.0)
         self.declare_parameter('size_weight', 0.04)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
@@ -68,6 +68,7 @@ class FrontierExplorer(Node):
         self.goal_handle = None
         self.current_goal = None     # (x, y)
         self.goal_sent_time = 0.0
+        self.current_goal_timeout = self.goal_timeout_sec
         self.goal_in_flight = False
         self.returning_home = False
         self.no_frontier_streak = 0
@@ -343,9 +344,13 @@ class FrontierExplorer(Node):
 
         self.current_goal = (gx, gy)
         self.goal_sent_time = time.monotonic()
+        dist = math.hypot(gx - rx, gy - ry)
+        self.current_goal_timeout = min(180.0, max(self.goal_timeout_sec, dist / 0.08 + 20.0))
         self.goal_in_flight = True
 
-        self.get_logger().info(f'Dispatching Nav2 {label} goal -> ({gx:.2f}, {gy:.2f})')
+        self.get_logger().info(
+            f'Dispatching Nav2 {label} goal -> ({gx:.2f}, {gy:.2f}) [timeout={self.current_goal_timeout:.0f}s]'
+        )
         send_future = self.nav_client.send_goal_async(goal_msg)
         send_future.add_done_callback(self._goal_response_cb)
         return True
@@ -394,6 +399,9 @@ class FrontierExplorer(Node):
         if status == GoalStatus.STATUS_SUCCEEDED:
             self.goals_completed += 1
             self.get_logger().info(f'Reached frontier {goal} (total reached: {self.goals_completed}).')
+            if self.auto_save and self.goals_completed % 5 == 0:
+                self.save_map_now()
+                self.map_saved = False  # allow final map save after exploration completes
         elif status == GoalStatus.STATUS_CANCELED:
             self.get_logger().info(f'Frontier goal {goal} canceled.')
         else:
@@ -417,7 +425,9 @@ class FrontierExplorer(Node):
         cmd = [
             'ros2', 'run', 'nav2_map_server', 'map_saver_cli',
             '-f', out_prefix,
-            '--ros-args', '-p', 'map_subscribe_transient_local:=true',
+            '--ros-args',
+            '-p', 'map_subscribe_transient_local:=true',
+            '-p', 'save_map_timeout:=10.0',
         ]
         self.get_logger().info(f'Saving map to {out_prefix}.pgm / .yaml ...')
         try:
@@ -454,7 +464,7 @@ class FrontierExplorer(Node):
 
         if self.goal_in_flight:
             elapsed = time.monotonic() - self.goal_sent_time
-            if elapsed > self.goal_timeout_sec:
+            if elapsed > self.current_goal_timeout:
                 self.get_logger().warn(f'Goal {self.current_goal} timed out after {elapsed:.0f}s; blacklisting.')
                 if self.current_goal is not None and not self.returning_home:
                     self.blacklist.append(self.current_goal)

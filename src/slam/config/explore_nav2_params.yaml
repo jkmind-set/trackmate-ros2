@@ -172,9 +172,9 @@ behavior_server:
     transform_tolerance: 0.2
     use_sim_time: false
     simulate_ahead_time: 2.0
-    max_rotational_vel: 0.65
-    min_rotational_vel: 0.30
-    rotational_acc_lim: 2.0
+    max_rotational_vel: 0.48
+    min_rotational_vel: 0.25
+    rotational_acc_lim: 1.8
 
 waypoint_follower:
   ros__parameters:
@@ -192,8 +192,8 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [0.20, 0.0, 0.50]
-    min_velocity: [-0.15, 0.0, -0.50]
+    max_velocity: [0.20, 0.0, 0.45]
+    min_velocity: [-0.15, 0.0, -0.45]
     max_accel: [1.2, 0.0, 2.0]
     max_decel: [-1.5, 0.0, -2.0]
     odom_topic: odom
