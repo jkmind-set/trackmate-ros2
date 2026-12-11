@@ -1,0 +1,40 @@
+# Named rooms / semantic waypoints for TrackMate's house map (src/slam/maps/house.yaml)
+map: house.yaml
+frame_id: map
+
+rooms:
+  hallway:
+    x: 0.0
+    y: 0.0
+    yaw: 0.0
+    description: Starting spot / central hallway (Pin A)
+  bedroom:
+    x: 0.1
+    y: 3.2
+    yaw: 0.0
+    description: North bedroom (Pin B)
+  study:
+    x: 2.0
+    y: 0.6
+    yaw: 0.0
+    description: East study (Pin C)
+  hall:
+    x: 0.4
+    y: -2.1
+    yaw: 0.0
+    description: South-central hall (Pin D)
+  portico:
+    x: -2.8
+    y: -4.3
+    yaw: 0.0
+    description: Southwest portico (Pin E)
+  kitchen:
+    x: -2.8
+    y: -2.2
+    yaw: 0.0
+    description: West kitchen (Pin F)
+
+aliases:
+  home: hallway
+  origin: hallway
+  start: hallway

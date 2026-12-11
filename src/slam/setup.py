@@ -29,6 +29,7 @@ setup(
         'console_scripts': [
             'map_save = slam.map_save:main',
             'frontier_explorer = slam.frontier_explorer:main',
+            'go_to_room = slam.go_to_room:main',
         ],
     },
 )
