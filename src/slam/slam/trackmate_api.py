@@ -19,6 +19,7 @@ Endpoints:
 """
 from __future__ import annotations
 
+import collections
 import hmac
 import json
 import math
@@ -258,6 +259,10 @@ class TrackMateApiNode(Node):
         self.battery_mv: int | None = None
         self.battery_pct: int | None = None
         self.battery_updated_at: float = 0.0
+        self.charging: bool = False
+        self._batt_history: collections.deque[tuple[float, int]] = collections.deque(maxlen=150)
+        self._charging_peak_mv: float = 0.0
+        self._last_moving_at: float = 0.0
 
         self.pose_x: float = 0.0
         self.pose_y: float = 0.0
@@ -383,10 +388,67 @@ class TrackMateApiNode(Node):
 
     def _battery_cb(self, msg: UInt16) -> None:
         mv = int(msg.data)
+        now = time.monotonic()
         with self._lock:
             self.battery_mv = mv
             self.battery_pct = battery_mv_to_pct(mv)
-            self.battery_updated_at = time.monotonic()
+            self.battery_updated_at = now
+            self._update_charging_state_locked(now, mv)
+
+    def _update_charging_state_locked(self, now: float, mv: int) -> None:
+        """Detect charger connection from voltage jump, sustained CC rise, or CV rail."""
+        vel_fresh = (now - self.cmd_updated_at) < 1.5
+        cmd_moving = vel_fresh and (abs(self.linear_x) > 0.015 or abs(self.angular_z) > 0.06)
+        moving = self.localizing or self.nav_state in ('navigating', 'recovering') or self.exploring or cmd_moving
+        if moving:
+            self._last_moving_at = now
+            self.charging = False
+            self._charging_peak_mv = 0.0
+            self._batt_history.clear()
+            return
+
+        # Ignore the first 15s after motors stop so battery sag rebound doesn't false-trigger
+        if self._last_moving_at > 0.0 and (now - self._last_moving_at) < 15.0:
+            self._batt_history.clear()
+            return
+
+        # Record at ~1 Hz and retain last 120s
+        if not self._batt_history or (now - self._batt_history[-1][0]) >= 0.9:
+            self._batt_history.append((now, mv))
+        while self._batt_history and (now - self._batt_history[0][0]) > 120.0:
+            self._batt_history.popleft()
+
+        recent = [v for t, v in self._batt_history if (now - t) <= 8.0]
+        if len(recent) < 3:
+            return
+        recent_avg = sum(recent) / len(recent)
+        span = self._batt_history[-1][0] - self._batt_history[0][0]
+
+        # 1. Fast plug-in jump: >= +100 mV compared to 15-35s ago
+        mid_old = [v for t, v in self._batt_history if 15.0 <= (now - t) <= 35.0]
+        fast_jump = bool(mid_old) and (recent_avg - (sum(mid_old) / len(mid_old))) >= 100.0
+
+        # 2. Sustained CC climb: >= +15 mV over >= 40s parked
+        oldest_window = [v for t, v in self._batt_history if (t - self._batt_history[0][0]) <= 10.0]
+        oldest_avg = (sum(oldest_window) / len(oldest_window)) if oldest_window else recent_avg
+        cc_climb = span >= 40.0 and (recent_avg - oldest_avg) >= 15.0
+
+        # 3. CV / top-off rail: sustained >= 8340 mV under active Pi 5 + LiDAR load
+        cv_rail = len(recent) >= 5 and recent_avg >= 8340.0
+
+        if not self.charging:
+            if fast_jump or cc_climb or cv_rail:
+                self.charging = True
+                self._charging_peak_mv = recent_avg
+                self.get_logger().info(f'Charger detected (recent={recent_avg:.0f} mV, span={span:.0f}s)')
+        else:
+            self._charging_peak_mv = max(self._charging_peak_mv, recent_avg)
+            unplug_drop = recent_avg <= (self._charging_peak_mv - 70.0)
+            discharging = span >= 50.0 and recent_avg < 8320.0 and (recent_avg - oldest_avg) <= -15.0
+            if unplug_drop or discharging:
+                self.charging = False
+                self._charging_peak_mv = 0.0
+                self.get_logger().info(f'Charger disconnected (recent={recent_avg:.0f} mV)')
 
     def _amcl_pose_cb(self, msg: PoseWithCovarianceStamped) -> None:
         p = msg.pose.pose.position
@@ -517,6 +579,9 @@ class TrackMateApiNode(Node):
             batt_mv = self.battery_mv if batt_fresh else None
             batt_pct = self.battery_pct if batt_fresh else None
             batt_stale = self.battery_mv is not None and not batt_fresh
+            if not batt_fresh:
+                self.charging = False
+            charging_now = bool(self.charging and batt_fresh)
 
             # Decay cmd_vel if stale (> 1.5s since last command)
             vel_fresh = (now - self.cmd_updated_at) < 1.5
@@ -567,6 +632,14 @@ class TrackMateApiNode(Node):
             elif cmd_moving:
                 mood = 'navigating'
                 status_text = f'Driving · {room_label}'
+            elif charging_now:
+                mood = 'charging'
+                if batt_pct is not None and batt_pct >= 98:
+                    status_text = f'Fully charged! · {batt_pct}%'
+                elif batt_pct is not None and batt_mv is not None:
+                    status_text = f'Charging · {batt_pct}% ({batt_mv / 1000.0:.2f} V)'
+                else:
+                    status_text = 'Charging...'
             elif low_battery:
                 mood = 'sleepy'
                 v_str = f'{batt_mv / 1000.0:.2f} V' if batt_mv else ''
@@ -585,6 +658,7 @@ class TrackMateApiNode(Node):
                 'battery_v': round(batt_mv / 1000.0, 2) if batt_mv else None,
                 'battery_pct': batt_pct,
                 'battery_stale': batt_stale,
+                'charging': charging_now,
                 'low_battery': low_battery,
                 'room': room_id,
                 'room_label': room_label,
