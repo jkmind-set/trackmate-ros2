@@ -465,8 +465,8 @@ class TrackMateApiNode(Node):
     def get_status_payload(self) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            # Decay transient arrived/failed/stopped/localized states back to idle after 10s
-            if self.nav_state in ('arrived', 'failed', 'stopped', 'localized') and (now - self._state_changed_at) > 10.0:
+            # Decay transient arrived/failed/stopped/localized states back to idle after 12s
+            if self.nav_state in ('arrived', 'failed', 'stopped', 'localized') and (now - self._state_changed_at) > 12.0:
                 self.nav_state = 'idle'
                 self.target_room = None
                 self.distance_remaining = None
@@ -508,6 +508,9 @@ class TrackMateApiNode(Node):
             elif self.nav_state == 'arrived':
                 mood = 'arrived'
                 status_text = f'Arrived at {target_label}!' if target_label else 'Arrived!'
+            elif self.nav_state == 'failed':
+                mood = 'recovering'
+                status_text = f"Couldn't reach {target_label}" if target_label else 'Navigation blocked'
             elif self.nav_state == 'stopped':
                 mood = 'idle'
                 status_text = 'Stopped'
