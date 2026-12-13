@@ -20,7 +20,8 @@ from launch_ros.descriptions import ComposableNode
 def launch_setup(context):
     compiled = os.environ.get('need_compile', 'False')
     map_name = LaunchConfiguration('map_name', default='house').perform(context)
-    start_room = LaunchConfiguration('start_room', default='hallway').perform(context)
+    start_room = LaunchConfiguration('start_room', default='auto').perform(context)
+    auto_localize = LaunchConfiguration('auto_localize', default='true').perform(context)
     enable_api = LaunchConfiguration('enable_api', default='true').perform(context)
     api_port = int(LaunchConfiguration('api_port', default='8090').perform(context))
     use_joy = LaunchConfiguration('use_joy', default='false').perform(context)
@@ -38,9 +39,19 @@ def launch_setup(context):
     nav2_params_file = os.path.join(slam_package_path, 'config/explore_nav2_params.yaml')
     dwb_params_file = os.path.join(slam_package_path, 'config/explore_dwb_params.yaml')
 
-    # Resolve initial AMCL pose from house_rooms.yaml
+    # Resolve initial AMCL pose: saved last pose (when start_room=auto) or named room from house_rooms.yaml
+    last_pose_yaml = '/home/ubuntu/.trackmate_last_pose.yaml'
     init_x, init_y, init_yaw = 0.0, 0.0, 0.0
-    if os.path.isfile(rooms_yaml):
+    if start_room.lower() == 'auto' and os.path.isfile(last_pose_yaml):
+        try:
+            with open(last_pose_yaml, 'r', encoding='utf-8') as f:
+                pdata = yaml.safe_load(f) or {}
+            init_x = float(pdata.get('x', 0.0))
+            init_y = float(pdata.get('y', 0.0))
+            init_yaw = float(pdata.get('yaw', 0.0))
+        except Exception:
+            pass
+    elif os.path.isfile(rooms_yaml):
         with open(rooms_yaml, 'r', encoding='utf-8') as f:
             rdata = yaml.safe_load(f) or {}
         rooms = rdata.get('rooms', {})
@@ -211,6 +222,8 @@ def launch_setup(context):
                 'port': api_port,
                 'rooms_yaml': rooms_yaml,
                 'map_yaml': map_yaml,
+                'last_pose_yaml': last_pose_yaml,
+                'auto_localize': auto_localize.lower() == 'true',
             }],
         )
         group_actions.append(TimerAction(period=15.0, actions=[api_node]))
@@ -219,7 +232,8 @@ def launch_setup(context):
 
     return [
         DeclareLaunchArgument('map_name', default_value='house'),
-        DeclareLaunchArgument('start_room', default_value='hallway'),
+        DeclareLaunchArgument('start_room', default_value='auto'),
+        DeclareLaunchArgument('auto_localize', default_value='true'),
         DeclareLaunchArgument('enable_api', default_value='true'),
         DeclareLaunchArgument('api_port', default_value='8090'),
         DeclareLaunchArgument('use_joy', default_value='false'),

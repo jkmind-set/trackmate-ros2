@@ -18,7 +18,7 @@ amcl:
     laser_min_range: 0.1
     laser_model_type: "likelihood_field"
     max_beams: 90
-    max_particles: 3000
+    max_particles: 5000
     min_particles: 500
     odom_frame_id: "odom"
     pf_err: 0.05
@@ -31,7 +31,7 @@ amcl:
     sigma_hit: 0.2
     tf_broadcast: true
     transform_tolerance: 1.0
-    update_min_a: 0.15
+    update_min_a: 0.08
     update_min_d: 0.15
     z_hit: 0.7
     z_max: 0.05

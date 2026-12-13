@@ -13,6 +13,7 @@ Endpoints:
   GET  /api/map.png         -> dark-themed PNG rendered from house.pgm
   POST /api/go/<room>       -> send Nav2 NavigateToPose goal to a named room
   POST /api/stop            -> emergency stop (cancel Nav2 goal + zero cmd_vel)
+  POST /api/localize        -> global AMCL localization ("Find Me" gentle spin)
   POST /api/explore/start   -> start frontier_explorer (if running)
   POST /api/explore/stop    -> stop frontier_explorer (if running)
 """
@@ -36,8 +37,14 @@ from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from sensor_msgs.msg import LaserScan
 from std_msgs.msg import UInt16
-from std_srvs.srv import Trigger
+from std_srvs.srv import Empty, Trigger
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None
 
 try:
     import tf2_ros
@@ -47,6 +54,7 @@ except ImportError:  # pragma: no cover
 
 DEFAULT_ROOMS_YAML = '/home/ubuntu/ros2_ws/src/slam/maps/house_rooms.yaml'
 DEFAULT_MAP_YAML = '/home/ubuntu/ros2_ws/src/slam/maps/house.yaml'
+DEFAULT_LAST_POSE_YAML = '/home/ubuntu/.trackmate_last_pose.yaml'
 DEFAULT_PORT = 8090
 
 # 2S LiPo linear calibration (6900 mV = 0%, 8400 mV = 100%)
@@ -194,6 +202,8 @@ class TrackMateApiNode(Node):
         self.declare_parameter('bind_host', '0.0.0.0')
         self.declare_parameter('rooms_yaml', DEFAULT_ROOMS_YAML)
         self.declare_parameter('map_yaml', DEFAULT_MAP_YAML)
+        self.declare_parameter('last_pose_yaml', DEFAULT_LAST_POSE_YAML)
+        self.declare_parameter('auto_localize', False)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
 
@@ -201,6 +211,8 @@ class TrackMateApiNode(Node):
         self.bind_host = str(self.get_parameter('bind_host').value)
         self.rooms_yaml = str(self.get_parameter('rooms_yaml').value)
         self.map_yaml = str(self.get_parameter('map_yaml').value)
+        self.last_pose_yaml = str(self.get_parameter('last_pose_yaml').value)
+        self.auto_localize = bool(self.get_parameter('auto_localize').value)
         self.map_frame = str(self.get_parameter('map_frame').value)
         self.base_frame = str(self.get_parameter('base_frame').value)
 
@@ -214,6 +226,9 @@ class TrackMateApiNode(Node):
 
         self.map_png: bytes | None = None
         self.map_meta: dict[str, Any] = {}
+        self._map_free: Any = None
+        self._map_field: Any = None
+        self._latest_scan: Any = None
         self._load_map()
 
         # Live telemetry state
@@ -224,15 +239,18 @@ class TrackMateApiNode(Node):
         self.pose_x: float = 0.0
         self.pose_y: float = 0.0
         self.pose_yaw: float = 0.0
+        self.pose_uncertainty: float | None = None
+        self.yaw_std: float | None = None
         self.pose_known: bool = False
         self.pose_updated_at: float = 0.0
+        self._last_pose_saved_at: float = 0.0
 
         self.linear_x: float = 0.0
         self.angular_z: float = 0.0
         self.cmd_updated_at: float = 0.0
 
-        # Navigation & explorer state
-        self.nav_state: str = 'idle'  # idle | navigating | recovering | arrived | failed | stopped
+        # Navigation, localization & explorer state
+        self.nav_state: str = 'idle'  # idle | navigating | recovering | arrived | failed | stopped | localized
         self.target_room: str | None = None
         self.distance_remaining: float | None = None
         self.recoveries: int = 0
@@ -240,20 +258,29 @@ class TrackMateApiNode(Node):
         self._state_changed_at: float = time.monotonic()
         self._active_goal_handle: Any = None
         self.exploring: bool = False
+        self.localizing: bool = False
+        self._localize_cancel = threading.Event()
+        self._auto_localize_triggered: bool = False
 
         # ROS subscriptions
         self.create_subscription(UInt16, '/ros_robot_controller/battery', self._battery_cb, 10)
         self.create_subscription(PoseWithCovarianceStamped, 'amcl_pose', self._amcl_pose_cb, 10)
         self.create_subscription(Twist, 'cmd_vel', self._cmd_vel_cb, 10)
+        self.create_subscription(LaserScan, 'scan_raw', self._scan_cb, 10)
 
-        # ROS publishers for E-STOP
+        # ROS publishers for E-STOP & instant AMCL pose seeding
         self.cmd_vel_pub = self.create_publisher(Twist, 'cmd_vel', 10)
         self.ctrl_cmd_vel_pub = self.create_publisher(Twist, '/controller/cmd_vel', 10)
+        self.initialpose_pub = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
 
-        # Nav2 & frontier explorer clients
+        # Nav2, AMCL global localization & frontier explorer clients
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+        self.global_loc_client = self.create_client(Empty, '/reinitialize_global_localization')
         self.explore_start_client = self.create_client(Trigger, '/frontier_explorer/start')
         self.explore_stop_client = self.create_client(Trigger, '/frontier_explorer/stop')
+
+        # Periodic pose persistence + optional auto-localize check
+        self.create_timer(2.0, self._maintenance_tick)
 
         # TF2 listener fallback (covers slam_toolbox mode where /amcl_pose isn't published)
         self.tf_buffer = None
@@ -288,8 +315,32 @@ class TrackMateApiNode(Node):
     def _load_map(self) -> None:
         try:
             self.map_png, self.map_meta = render_map_png(self.map_yaml)
+            self._build_scan_match_field()
         except Exception as exc:
             self.get_logger().warn(f'Could not render map PNG from {self.map_yaml}: {exc}')
+
+    def _build_scan_match_field(self) -> None:
+        """Precompute 2D wall likelihood field from house.pgm for 0.1s global localization."""
+        if np is None or not self.map_yaml or not os.path.isfile(self.map_yaml):
+            return
+        with open(self.map_yaml, 'r', encoding='utf-8') as f:
+            ydata = yaml.safe_load(f) or {}
+        image_rel = ydata.get('image', '')
+        pgm_path = image_rel if os.path.isabs(image_rel) else os.path.join(os.path.dirname(self.map_yaml), image_rel)
+        if not os.path.isfile(pgm_path):
+            return
+        w, h, pix = _read_pgm(pgm_path)
+        grid = np.frombuffer(pix, dtype=np.uint8).reshape((h, w))
+        walls = (grid <= 60).astype(np.float32)
+        self._map_free = (grid >= 230)
+        k = np.array([0.05, 0.15, 0.35, 0.7, 1.0, 0.7, 0.35, 0.15, 0.05], dtype=np.float32)
+        field = np.apply_along_axis(lambda r: np.convolve(r, k, mode='same'), 1, walls)
+        field = np.apply_along_axis(lambda c: np.convolve(c, k, mode='same'), 0, field)
+        self._map_field = np.clip(field, 0.0, 1.0)
+
+    def _scan_cb(self, msg: LaserScan) -> None:
+        with self._lock:
+            self._latest_scan = msg
 
     # ---------- ROS Callbacks ----------
 
@@ -303,12 +354,58 @@ class TrackMateApiNode(Node):
     def _amcl_pose_cb(self, msg: PoseWithCovarianceStamped) -> None:
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
+        cov = msg.pose.covariance
+        cov_x = float(cov[0]) if len(cov) > 0 else 0.0
+        cov_y = float(cov[7]) if len(cov) > 7 else 0.0
+        cov_yaw = float(cov[35]) if len(cov) > 35 else 0.0
         with self._lock:
             self.pose_x = float(p.x)
             self.pose_y = float(p.y)
             self.pose_yaw = quaternion_to_yaw(q.z, q.w)
+            self.pose_uncertainty = math.sqrt(max(0.0, cov_x + cov_y))
+            self.yaw_std = math.sqrt(max(0.0, cov_yaw))
             self.pose_known = True
             self.pose_updated_at = time.monotonic()
+
+    def _save_last_pose(self, force: bool = False) -> None:
+        if not self.last_pose_yaml:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if not self.pose_known:
+                return
+            if not force:
+                if (now - self._last_pose_saved_at) < 5.0:
+                    return
+                if self.pose_uncertainty is not None and self.pose_uncertainty > 0.35:
+                    return
+            room_id, _ = self._nearest_room(self.pose_x, self.pose_y)
+            payload = {
+                'x': round(self.pose_x, 4),
+                'y': round(self.pose_y, 4),
+                'yaw': round(self.pose_yaw, 4),
+                'room': room_id,
+                'uncertainty': round(self.pose_uncertainty, 4) if self.pose_uncertainty is not None else None,
+                'updated_at': time.time(),
+            }
+            self._last_pose_saved_at = now
+        try:
+            tmp_path = f'{self.last_pose_yaml}.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                yaml.safe_dump(payload, f, sort_keys=False)
+            os.replace(tmp_path, self.last_pose_yaml)
+        except Exception as exc:
+            self.get_logger().warn(f'Could not persist last pose: {exc}')
+
+    def _maintenance_tick(self) -> None:
+        self._save_last_pose(force=False)
+        if self.auto_localize and not self._auto_localize_triggered:
+            with self._lock:
+                has_scan = self._latest_scan is not None
+            if has_scan and self._map_field is not None:
+                self._auto_localize_triggered = True
+                self.get_logger().info('auto_localize enabled: running instant LiDAR scan-matching...')
+                self.start_global_localization()
 
     def _cmd_vel_cb(self, msg: Twist) -> None:
         with self._lock:
@@ -368,8 +465,8 @@ class TrackMateApiNode(Node):
     def get_status_payload(self) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            # Decay transient arrived/failed/stopped states back to idle after 10s
-            if self.nav_state in ('arrived', 'failed', 'stopped') and (now - self._state_changed_at) > 10.0:
+            # Decay transient arrived/failed/stopped/localized states back to idle after 10s
+            if self.nav_state in ('arrived', 'failed', 'stopped', 'localized') and (now - self._state_changed_at) > 10.0:
                 self.nav_state = 'idle'
                 self.target_room = None
                 self.distance_remaining = None
@@ -386,9 +483,12 @@ class TrackMateApiNode(Node):
 
             low_battery = self.battery_pct is not None and self.battery_pct < LOW_BATTERY_PCT
             recent_recovery = self.nav_state == 'navigating' and (now - self._last_recovery_at) < 4.5
-            moving = self.nav_state in ('navigating', 'recovering') or self.exploring or cmd_moving
+            moving = self.localizing or self.nav_state in ('navigating', 'recovering') or self.exploring or cmd_moving
 
-            if recent_recovery or self.nav_state == 'recovering':
+            if self.localizing:
+                mood = 'exploring'
+                status_text = 'Finding my room...'
+            elif recent_recovery or self.nav_state == 'recovering':
                 mood = 'recovering'
                 status_text = f'Rerouting to {target_label}...' if target_label else 'Rerouting...'
             elif self.exploring:
@@ -402,6 +502,9 @@ class TrackMateApiNode(Node):
                     status_text = f'Heading to {target_label}...'
                 else:
                     status_text = 'Navigating...'
+            elif self.nav_state == 'localized':
+                mood = 'arrived'
+                status_text = f'Found myself in {room_label}!' if room_id else 'Localized!'
             elif self.nav_state == 'arrived':
                 mood = 'arrived'
                 status_text = f'Arrived at {target_label}!' if target_label else 'Arrived!'
@@ -437,12 +540,14 @@ class TrackMateApiNode(Node):
                     'y': round(self.pose_y, 3),
                     'yaw': round(self.pose_yaw, 3),
                     'known': self.pose_known,
+                    'uncertainty': round(self.pose_uncertainty, 3) if self.pose_uncertainty is not None else None,
                 },
                 'velocity': {
                     'linear_x': round(lin_x, 3),
                     'angular_z': round(ang_z, 3),
                 },
                 'moving': moving,
+                'localizing': self.localizing,
                 'nav_state': self.nav_state,
                 'target_room': self.target_room,
                 'target_label': target_label,
@@ -560,6 +665,7 @@ class TrackMateApiNode(Node):
 
     def emergency_stop(self) -> tuple[int, dict[str, Any]]:
         self.get_logger().warn('HTTP API: E-STOP triggered!')
+        self._localize_cancel.set()
         with self._lock:
             if self._active_goal_handle is not None:
                 try:
@@ -571,6 +677,7 @@ class TrackMateApiNode(Node):
             self.target_room = None
             self.distance_remaining = None
             self.exploring = False
+            self.localizing = False
             self._state_changed_at = time.monotonic()
 
         # Also stop frontier_explorer if available
@@ -586,6 +693,162 @@ class TrackMateApiNode(Node):
             self.ctrl_cmd_vel_pub.publish(zero)
 
         return 200, {'ok': True, 'message': 'E-STOP triggered'}
+
+    def _run_lidar_scan_match(self) -> tuple[float, float, float, float] | None:
+        """Coarse-to-fine 2D correlative scan matching against house.pgm (~0.1s on Pi 5)."""
+        if np is None or self._map_field is None or self._map_free is None:
+            return None
+        with self._lock:
+            msg = self._latest_scan
+        if msg is None:
+            return None
+
+        w = int(self.map_meta['width'])
+        h = int(self.map_meta['height'])
+        res = float(self.map_meta['resolution'])
+        ox = float(self.map_meta['origin_x'])
+        oy = float(self.map_meta['origin_y'])
+        free = self._map_free
+        field = self._map_field
+
+        angles = msg.angle_min + np.arange(len(msg.ranges)) * msg.angle_increment
+        ranges = np.array(msg.ranges, dtype=np.float32)
+        valid = np.isfinite(ranges) & (ranges > 0.15) & (ranges < 8.0)
+        n_valid = int(valid.sum())
+        if n_valid < 30:
+            return None
+        stride = max(1, n_valid // 90)
+        angles = angles[valid][::stride]
+        ranges = ranges[valid][::stride]
+
+        # Stage 1: Coarse search across entire house floor at 25cm x 5deg
+        ys, xs = np.where(free[::5, ::5])
+        if len(xs) == 0:
+            return None
+        cand_c = xs * 5
+        cand_r = ys * 5
+
+        best_score = -1.0
+        best_pose: tuple[int, int, int] | None = None
+        for deg in range(0, 360, 5):
+            th = math.radians(deg)
+            a = angles + th
+            dc = np.round((ranges * np.cos(a)) / res).astype(np.int32)
+            dr = np.round(-(ranges * np.sin(a)) / res).astype(np.int32)
+            cc = cand_c[:, None] + dc[None, :]
+            rr = cand_r[:, None] + dr[None, :]
+            inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
+            scores = (field[np.clip(rr, 0, h - 1), np.clip(cc, 0, w - 1)] * inb).mean(axis=1)
+            idx = int(np.argmax(scores))
+            sc = float(scores[idx])
+            if sc > best_score:
+                best_score = sc
+                best_pose = (int(cand_c[idx]), int(cand_r[idx]), deg)
+
+        if best_pose is None:
+            return None
+
+        # Stage 2: Fine search around coarse winner at 5cm x 1deg
+        bc, br, bdeg = best_pose
+        fc_list = np.arange(max(0, bc - 5), min(w, bc + 6))
+        fr_list = np.arange(max(0, br - 5), min(h, br + 6))
+        fc, fr = np.meshgrid(fc_list, fr_list)
+        fc, fr = fc.ravel(), fr.ravel()
+        keep = free[fr, fc]
+        if keep.any():
+            fc, fr = fc[keep], fr[keep]
+
+        for deg in range(bdeg - 6, bdeg + 7, 1):
+            th = math.radians(deg)
+            a = angles + th
+            dc = np.round((ranges * np.cos(a)) / res).astype(np.int32)
+            dr = np.round(-(ranges * np.sin(a)) / res).astype(np.int32)
+            cc = fc[:, None] + dc[None, :]
+            rr = fr[:, None] + dr[None, :]
+            inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
+            scores = (field[np.clip(rr, 0, h - 1), np.clip(cc, 0, w - 1)] * inb).mean(axis=1)
+            idx = int(np.argmax(scores))
+            sc = float(scores[idx])
+            if sc > best_score:
+                best_score = sc
+                best_pose = (int(fc[idx]), int(fr[idx]), deg)
+
+        c, r, deg = best_pose
+        wx = ox + c * res
+        wy = oy + (h - 1 - r) * res
+        wyaw = math.atan2(math.sin(math.radians(deg)), math.cos(math.radians(deg)))
+        return wx, wy, wyaw, best_score
+
+    def _publish_initial_pose(self, x: float, y: float, yaw: float) -> None:
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = self.frame_id
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.pose.position.x = float(x)
+        msg.pose.pose.position.y = float(y)
+        msg.pose.pose.orientation.z = math.sin(yaw * 0.5)
+        msg.pose.pose.orientation.w = math.cos(yaw * 0.5)
+        cov = [0.0] * 36
+        cov[0] = 0.04   # ~20cm x std
+        cov[7] = 0.04   # ~20cm y std
+        cov[35] = 0.03  # ~10deg yaw std
+        msg.pose.covariance = cov
+        self.initialpose_pub.publish(msg)
+
+    def start_global_localization(self) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            if self.localizing:
+                return 200, {'ok': True, 'message': 'Already finding room...'}
+            if self._latest_scan is None or self._map_field is None:
+                return 503, {'ok': False, 'error': 'Waiting for /scan_raw and house map'}
+            if self._active_goal_handle is not None:
+                try:
+                    self._active_goal_handle.cancel_goal_async()
+                except Exception:
+                    pass
+                self._active_goal_handle = None
+            self.localizing = True
+            self.nav_state = 'idle'
+            self.target_room = None
+            self.distance_remaining = None
+            self._state_changed_at = time.monotonic()
+            self._localize_cancel.clear()
+
+        self.get_logger().info('HTTP API: Running instant 360-deg LiDAR correlative scan-matching...')
+        threading.Thread(target=self._localize_worker, daemon=True).start()
+        return 202, {'ok': True, 'message': 'Finding my room via LiDAR...'}
+
+    def _localize_worker(self) -> None:
+        try:
+            t0 = time.monotonic()
+            match = self._run_lidar_scan_match()
+            if match is None or self._localize_cancel.is_set():
+                self.get_logger().warn('LiDAR scan-match could not converge (insufficient scan rays)')
+                return
+
+            wx, wy, wyaw, score = match
+            elapsed = time.monotonic() - t0
+            self._publish_initial_pose(wx, wy, wyaw)
+
+            with self._lock:
+                self.pose_x = wx
+                self.pose_y = wy
+                self.pose_yaw = wyaw
+                self.pose_uncertainty = round(max(0.05, 1.0 - score), 3)
+                self.yaw_std = 0.1
+                self.pose_known = True
+                self.pose_updated_at = time.monotonic()
+                room_id, _ = self._nearest_room(wx, wy)
+                self.nav_state = 'localized'
+                self._state_changed_at = time.monotonic()
+
+            self._save_last_pose(force=True)
+            self.get_logger().info(
+                f'LiDAR scan-match locked in {elapsed:.2f}s! '
+                f'room={room_id} pose=({wx:.2f}, {wy:.2f}, yaw={math.degrees(wyaw):.0f}deg) score={score:.3f}'
+            )
+        finally:
+            with self._lock:
+                self.localizing = False
 
     def set_explore(self, start: bool) -> tuple[int, dict[str, Any]]:
         client = self.explore_start_client if start else self.explore_stop_client
@@ -661,6 +924,9 @@ class TrackMateApiNode(Node):
                     self._send_json(code, payload)
                 elif path == '/api/stop':
                     code, payload = node.emergency_stop()
+                    self._send_json(code, payload)
+                elif path == '/api/localize':
+                    code, payload = node.start_global_localization()
                     self._send_json(code, payload)
                 elif path == '/api/explore/start':
                     code, payload = node.set_explore(True)
