@@ -56,6 +56,9 @@ DEFAULT_ROOMS_YAML = '/home/ubuntu/ros2_ws/src/slam/maps/house_rooms.yaml'
 DEFAULT_MAP_YAML = '/home/ubuntu/ros2_ws/src/slam/maps/house.yaml'
 DEFAULT_LAST_POSE_YAML = '/home/ubuntu/.trackmate_last_pose.yaml'
 DEFAULT_PORT = 8090
+DEFAULT_MIN_SCAN_MATCH_SCORE = 0.60
+DEFAULT_MIN_SCAN_MATCH_MARGIN = 0.05
+MAX_HTTP_BODY_BYTES = 65536
 
 # 2S LiPo linear calibration (6900 mV = 0%, 8400 mV = 100%)
 BATTERY_MIN_MV = 6900
@@ -204,6 +207,8 @@ class TrackMateApiNode(Node):
         self.declare_parameter('map_yaml', DEFAULT_MAP_YAML)
         self.declare_parameter('last_pose_yaml', DEFAULT_LAST_POSE_YAML)
         self.declare_parameter('auto_localize', False)
+        self.declare_parameter('min_scan_match_score', DEFAULT_MIN_SCAN_MATCH_SCORE)
+        self.declare_parameter('min_scan_match_margin', DEFAULT_MIN_SCAN_MATCH_MARGIN)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
 
@@ -213,6 +218,8 @@ class TrackMateApiNode(Node):
         self.map_yaml = str(self.get_parameter('map_yaml').value)
         self.last_pose_yaml = str(self.get_parameter('last_pose_yaml').value)
         self.auto_localize = bool(self.get_parameter('auto_localize').value)
+        self.min_scan_match_score = float(self.get_parameter('min_scan_match_score').value)
+        self.min_scan_match_margin = float(self.get_parameter('min_scan_match_margin').value)
         self.map_frame = str(self.get_parameter('map_frame').value)
         self.base_frame = str(self.get_parameter('base_frame').value)
 
@@ -227,6 +234,7 @@ class TrackMateApiNode(Node):
         self.map_png: bytes | None = None
         self.map_meta: dict[str, Any] = {}
         self._map_free: Any = None
+        self._map_walls: Any = None
         self._map_field: Any = None
         self._latest_scan: Any = None
         self._load_map()
@@ -250,13 +258,15 @@ class TrackMateApiNode(Node):
         self.cmd_updated_at: float = 0.0
 
         # Navigation, localization & explorer state
-        self.nav_state: str = 'idle'  # idle | navigating | recovering | arrived | failed | stopped | localized
+        self.nav_state: str = 'idle'  # idle | navigating | recovering | arrived | failed | stopped | localized | low_confidence
         self.target_room: str | None = None
         self.distance_remaining: float | None = None
         self.recoveries: int = 0
         self._last_recovery_at: float = 0.0
         self._state_changed_at: float = time.monotonic()
         self._active_goal_handle: Any = None
+        self._nav_seq: int = 0
+        self._estop_cancel = threading.Event()
         self.exploring: bool = False
         self.localizing: bool = False
         self._localize_cancel = threading.Event()
@@ -320,7 +330,7 @@ class TrackMateApiNode(Node):
             self.get_logger().warn(f'Could not render map PNG from {self.map_yaml}: {exc}')
 
     def _build_scan_match_field(self) -> None:
-        """Precompute 2D wall likelihood field from house.pgm for 0.1s global localization."""
+        """Precompute true Gaussian wall likelihood field (no additive saturation)."""
         if np is None or not self.map_yaml or not os.path.isfile(self.map_yaml):
             return
         with open(self.map_yaml, 'r', encoding='utf-8') as f:
@@ -331,12 +341,23 @@ class TrackMateApiNode(Node):
             return
         w, h, pix = _read_pgm(pgm_path)
         grid = np.frombuffer(pix, dtype=np.uint8).reshape((h, w))
-        walls = (grid <= 60).astype(np.float32)
+        walls = (grid <= 60)
+        self._map_walls = walls
         self._map_free = (grid >= 230)
-        k = np.array([0.05, 0.15, 0.35, 0.7, 1.0, 0.7, 0.35, 0.15, 0.05], dtype=np.float32)
-        field = np.apply_along_axis(lambda r: np.convolve(r, k, mode='same'), 1, walls)
-        field = np.apply_along_axis(lambda c: np.convolve(c, k, mode='same'), 0, field)
-        self._map_field = np.clip(field, 0.0, 1.0)
+
+        sigma = 1.6  # pixels (~8 cm)
+        field = np.zeros((h, w), dtype=np.float32)
+        wy, wx = np.where(walls)
+        for dr in range(-5, 6):
+            for dc in range(-5, 6):
+                val = math.exp(-0.5 * (dr * dr + dc * dc) / (sigma * sigma))
+                if val < 0.02:
+                    continue
+                rr = wy + dr
+                cc = wx + dc
+                ok = (rr >= 0) & (rr < h) & (cc >= 0) & (cc < w)
+                field[rr[ok], cc[ok]] = np.maximum(field[rr[ok], cc[ok]], val)
+        self._map_field = field
 
     def _scan_cb(self, msg: LaserScan) -> None:
         with self._lock:
@@ -465,8 +486,8 @@ class TrackMateApiNode(Node):
     def get_status_payload(self) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            # Decay transient arrived/failed/stopped/localized states back to idle after 12s
-            if self.nav_state in ('arrived', 'failed', 'stopped', 'localized') and (now - self._state_changed_at) > 12.0:
+            # Decay transient arrived/failed/stopped/localized/low_confidence states back to idle after 12s
+            if self.nav_state in ('arrived', 'failed', 'stopped', 'localized', 'low_confidence') and (now - self._state_changed_at) > 12.0:
                 self.nav_state = 'idle'
                 self.target_room = None
                 self.distance_remaining = None
@@ -505,6 +526,9 @@ class TrackMateApiNode(Node):
             elif self.nav_state == 'localized':
                 mood = 'arrived'
                 status_text = f'Found myself in {room_label}!' if room_id else 'Localized!'
+            elif self.nav_state == 'low_confidence':
+                mood = 'recovering'
+                status_text = 'Uncertain room — AMCL reset'
             elif self.nav_state == 'arrived':
                 mood = 'arrived'
                 status_text = f'Arrived at {target_label}!' if target_label else 'Arrived!'
@@ -589,6 +613,9 @@ class TrackMateApiNode(Node):
         goal.pose = pose
 
         with self._lock:
+            self._nav_seq += 1
+            seq = self._nav_seq
+            self._estop_cancel.set()  # stop any active E-STOP zero-burst
             # Cancel existing goal cleanly if one is active
             if self._active_goal_handle is not None:
                 try:
@@ -603,38 +630,53 @@ class TrackMateApiNode(Node):
             self.recoveries = 0
             self._state_changed_at = time.monotonic()
 
-        send_future = self.nav_client.send_goal_async(goal, feedback_callback=self._nav_feedback_cb)
-        send_future.add_done_callback(lambda fut, r=key: self._nav_goal_response_cb(fut, r))
-        self.get_logger().info(f"HTTP API: Sending TrackMate to '{key}' ({target['x']:.2f}, {target['y']:.2f})")
+        send_future = self.nav_client.send_goal_async(
+            goal,
+            feedback_callback=lambda fb, s=seq: self._nav_feedback_cb(fb, s),
+        )
+        send_future.add_done_callback(lambda fut, r=key, s=seq: self._nav_goal_response_cb(fut, r, s))
+        self.get_logger().info(f"HTTP API: Sending TrackMate to '{key}' ({target['x']:.2f}, {target['y']:.2f}) [seq={seq}]")
         return 202, {'ok': True, 'room': key, 'message': f"Heading to {key.replace('_', ' ').title()}"}
 
-    def _nav_goal_response_cb(self, future: Any, room_key: str) -> None:
+    def _nav_goal_response_cb(self, future: Any, room_key: str, seq: int) -> None:
         try:
             goal_handle = future.result()
         except Exception as exc:
             self.get_logger().error(f"Goal dispatch error for '{room_key}': {exc}")
             with self._lock:
-                self.nav_state = 'failed'
-                self._state_changed_at = time.monotonic()
-            return
-
-        if not goal_handle or not goal_handle.accepted:
-            self.get_logger().warn(f"Nav2 rejected goal for '{room_key}'")
-            with self._lock:
-                self.nav_state = 'failed'
-                self._state_changed_at = time.monotonic()
+                if seq == self._nav_seq:
+                    self.nav_state = 'failed'
+                    self._state_changed_at = time.monotonic()
             return
 
         with self._lock:
-            self._active_goal_handle = goal_handle
-        result_future = goal_handle.get_result_async()
-        result_future.add_done_callback(lambda fut, r=room_key: self._nav_result_cb(fut, r))
+            if seq != self._nav_seq:
+                # A newer goal or E-STOP superseded this request before acceptance
+                if goal_handle and goal_handle.accepted:
+                    try:
+                        goal_handle.cancel_goal_async()
+                    except Exception:
+                        pass
+                return
 
-    def _nav_feedback_cb(self, feedback_msg: Any) -> None:
+            if not goal_handle or not goal_handle.accepted:
+                self.get_logger().warn(f"Nav2 rejected goal for '{room_key}'")
+                self.nav_state = 'failed'
+                self._state_changed_at = time.monotonic()
+                return
+
+            self._active_goal_handle = goal_handle
+
+        result_future = goal_handle.get_result_async()
+        result_future.add_done_callback(lambda fut, r=room_key, s=seq: self._nav_result_cb(fut, r, s))
+
+    def _nav_feedback_cb(self, feedback_msg: Any, seq: int) -> None:
         fb = feedback_msg.feedback
         pos = fb.current_pose.pose.position
         ori = fb.current_pose.pose.orientation
         with self._lock:
+            if seq != self._nav_seq:
+                return
             self.distance_remaining = float(fb.distance_remaining)
             new_rec = int(fb.number_of_recoveries)
             if new_rec > self.recoveries:
@@ -646,7 +688,7 @@ class TrackMateApiNode(Node):
             self.pose_known = True
             self.pose_updated_at = time.monotonic()
 
-    def _nav_result_cb(self, future: Any, room_key: str) -> None:
+    def _nav_result_cb(self, future: Any, room_key: str, seq: int) -> None:
         try:
             res = future.result()
             status = res.status if res else GoalStatus.STATUS_UNKNOWN
@@ -654,6 +696,8 @@ class TrackMateApiNode(Node):
             status = GoalStatus.STATUS_UNKNOWN
 
         with self._lock:
+            if seq != self._nav_seq:
+                return
             self._active_goal_handle = None
             self._state_changed_at = time.monotonic()
             if status == GoalStatus.STATUS_SUCCEEDED:
@@ -670,6 +714,9 @@ class TrackMateApiNode(Node):
         self.get_logger().warn('HTTP API: E-STOP triggered!')
         self._localize_cancel.set()
         with self._lock:
+            self._nav_seq += 1
+            stop_seq = self._nav_seq
+            self._estop_cancel.clear()
             if self._active_goal_handle is not None:
                 try:
                     self._active_goal_handle.cancel_goal_async()
@@ -690,16 +737,37 @@ class TrackMateApiNode(Node):
             except Exception:
                 pass
 
+        # Publish immediate zero Twist and repeat every 50ms for 0.6s so velocity_smoother
+        # cannot overwrite the stop before Nav2 goal cancellation takes effect.
         zero = Twist()
-        for _ in range(3):
-            self.cmd_vel_pub.publish(zero)
-            self.ctrl_cmd_vel_pub.publish(zero)
+        self.cmd_vel_pub.publish(zero)
+        self.ctrl_cmd_vel_pub.publish(zero)
+        threading.Thread(target=self._estop_zero_burst, args=(stop_seq,), daemon=True).start()
 
         return 200, {'ok': True, 'message': 'E-STOP triggered'}
 
-    def _run_lidar_scan_match(self) -> tuple[float, float, float, float] | None:
-        """Coarse-to-fine 2D correlative scan matching against house.pgm (~0.1s on Pi 5)."""
-        if np is None or self._map_field is None or self._map_free is None:
+    def _estop_zero_burst(self, stop_seq: int) -> None:
+        zero = Twist()
+        for _ in range(12):
+            if self._estop_cancel.wait(0.05):
+                return
+            with self._lock:
+                if self._nav_seq != stop_seq:
+                    return
+            try:
+                self.cmd_vel_pub.publish(zero)
+                self.ctrl_cmd_vel_pub.publish(zero)
+            except Exception:
+                return
+
+    def _run_lidar_scan_match(self) -> tuple[float, float, float, float, float] | None:
+        """Coarse-to-fine 2D correlative scan matching against house.pgm (~0.2s on Pi 5).
+
+        Uses a true Gaussian distance likelihood field + dual-point ray wall-penetration
+        penalty, refines the top-3 spatially distinct coarse peaks, and returns
+        (x, y, yaw, best_score, margin_over_second_peak) or None.
+        """
+        if np is None or self._map_field is None or self._map_free is None or self._map_walls is None:
             return None
         with self._lock:
             msg = self._latest_scan
@@ -712,6 +780,7 @@ class TrackMateApiNode(Node):
         ox = float(self.map_meta['origin_x'])
         oy = float(self.map_meta['origin_y'])
         free = self._map_free
+        walls = self._map_walls
         field = self._map_field
 
         angles = msg.angle_min + np.arange(len(msg.ranges)) * msg.angle_increment
@@ -723,6 +792,25 @@ class TrackMateApiNode(Node):
         stride = max(1, n_valid // 90)
         angles = angles[valid][::stride]
         ranges = ranges[valid][::stride]
+        long_ray = ranges[None, :] > 0.6
+
+        def score_batch(cand_c_arr: Any, cand_r_arr: Any, deg: int) -> Any:
+            th = math.radians(deg)
+            a = angles + th
+            dc = np.round((ranges * np.cos(a)) / res).astype(np.int32)
+            dr = np.round(-(ranges * np.sin(a)) / res).astype(np.int32)
+            cc = cand_c_arr[:, None] + dc[None, :]
+            rr = cand_r_arr[:, None] + dr[None, :]
+            inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
+            ep = field[np.clip(rr, 0, h - 1), np.clip(cc, 0, w - 1)] * inb
+
+            # Penalize rays passing through solid walls at 1/3 or 2/3 of range
+            c1 = np.clip(cand_c_arr[:, None] + (dc // 3)[None, :], 0, w - 1)
+            r1 = np.clip(cand_r_arr[:, None] + (dr // 3)[None, :], 0, h - 1)
+            c2 = np.clip(cand_c_arr[:, None] + ((dc * 2) // 3)[None, :], 0, w - 1)
+            r2 = np.clip(cand_r_arr[:, None] + ((dr * 2) // 3)[None, :], 0, h - 1)
+            blocked = (walls[r1, c1] | walls[r2, c2]) & long_ray
+            return (ep - 0.6 * blocked).mean(axis=1)
 
         # Stage 1: Coarse search across entire house floor at 25cm x 5deg
         ys, xs = np.where(free[::5, ::5])
@@ -731,56 +819,59 @@ class TrackMateApiNode(Node):
         cand_c = xs * 5
         cand_r = ys * 5
 
-        best_score = -1.0
-        best_pose: tuple[int, int, int] | None = None
+        cell_best = np.full(len(cand_c), -1.0, dtype=np.float32)
+        cell_deg = np.zeros(len(cand_c), dtype=np.int32)
         for deg in range(0, 360, 5):
-            th = math.radians(deg)
-            a = angles + th
-            dc = np.round((ranges * np.cos(a)) / res).astype(np.int32)
-            dr = np.round(-(ranges * np.sin(a)) / res).astype(np.int32)
-            cc = cand_c[:, None] + dc[None, :]
-            rr = cand_r[:, None] + dr[None, :]
-            inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
-            scores = (field[np.clip(rr, 0, h - 1), np.clip(cc, 0, w - 1)] * inb).mean(axis=1)
-            idx = int(np.argmax(scores))
-            sc = float(scores[idx])
-            if sc > best_score:
-                best_score = sc
-                best_pose = (int(cand_c[idx]), int(cand_r[idx]), deg)
+            scores = score_batch(cand_c, cand_r, deg)
+            better = scores > cell_best
+            cell_best[better] = scores[better]
+            cell_deg[better] = deg
 
-        if best_pose is None:
+        # Select top-3 spatially distinct coarse peaks (>= 1.0m apart)
+        sep_px = max(1.0, 1.0 / res)
+        order = np.argsort(cell_best)[::-1]
+        peaks: list[tuple[int, int, int]] = []
+        for idx in order:
+            c0, r0, d0 = int(cand_c[idx]), int(cand_r[idx]), int(cell_deg[idx])
+            if all(math.hypot(c0 - pc, r0 - pr) >= sep_px for pc, pr, _ in peaks):
+                peaks.append((c0, r0, d0))
+                if len(peaks) >= 3:
+                    break
+
+        if not peaks:
             return None
 
-        # Stage 2: Fine search around coarse winner at 5cm x 1deg
-        bc, br, bdeg = best_pose
-        fc_list = np.arange(max(0, bc - 5), min(w, bc + 6))
-        fr_list = np.arange(max(0, br - 5), min(h, br + 6))
-        fc, fr = np.meshgrid(fc_list, fr_list)
-        fc, fr = fc.ravel(), fr.ravel()
-        keep = free[fr, fc]
-        if keep.any():
-            fc, fr = fc[keep], fr[keep]
+        # Stage 2: Fine search around each top distinct peak at 5cm x 1deg
+        refined: list[tuple[float, int, int, int]] = []
+        for bc, br, bdeg in peaks:
+            fc_list = np.arange(max(0, bc - 5), min(w, bc + 6))
+            fr_list = np.arange(max(0, br - 5), min(h, br + 6))
+            fc, fr = np.meshgrid(fc_list, fr_list)
+            fc, fr = fc.ravel(), fr.ravel()
+            keep = free[fr, fc]
+            if keep.any():
+                fc, fr = fc[keep], fr[keep]
 
-        for deg in range(bdeg - 6, bdeg + 7, 1):
-            th = math.radians(deg)
-            a = angles + th
-            dc = np.round((ranges * np.cos(a)) / res).astype(np.int32)
-            dr = np.round(-(ranges * np.sin(a)) / res).astype(np.int32)
-            cc = fc[:, None] + dc[None, :]
-            rr = fr[:, None] + dr[None, :]
-            inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
-            scores = (field[np.clip(rr, 0, h - 1), np.clip(cc, 0, w - 1)] * inb).mean(axis=1)
-            idx = int(np.argmax(scores))
-            sc = float(scores[idx])
-            if sc > best_score:
-                best_score = sc
-                best_pose = (int(fc[idx]), int(fr[idx]), deg)
+            peak_score = -1.0
+            peak_pose = (bc, br, bdeg)
+            for deg in range(bdeg - 6, bdeg + 7, 1):
+                scores = score_batch(fc, fr, deg)
+                idx = int(np.argmax(scores))
+                sc = float(scores[idx])
+                if sc > peak_score:
+                    peak_score = sc
+                    peak_pose = (int(fc[idx]), int(fr[idx]), deg)
+            refined.append((peak_score, peak_pose[0], peak_pose[1], peak_pose[2]))
 
-        c, r, deg = best_pose
+        refined.sort(key=lambda item: item[0], reverse=True)
+        best_score, c, r, deg = refined[0]
+        second_score = refined[1][0] if len(refined) > 1 else 0.0
+
         wx = ox + c * res
         wy = oy + (h - 1 - r) * res
         wyaw = math.atan2(math.sin(math.radians(deg)), math.cos(math.radians(deg)))
-        return wx, wy, wyaw, best_score
+        margin = best_score - second_score
+        return wx, wy, wyaw, best_score, margin
 
     def _publish_initial_pose(self, x: float, y: float, yaw: float) -> None:
         msg = PoseWithCovarianceStamped()
@@ -820,16 +911,38 @@ class TrackMateApiNode(Node):
         threading.Thread(target=self._localize_worker, daemon=True).start()
         return 202, {'ok': True, 'message': 'Finding my room via LiDAR...'}
 
+    def _fallback_amcl_global_localization(self, reason: str) -> None:
+        self.get_logger().warn(f'{reason} — falling back to AMCL /reinitialize_global_localization')
+        if self.global_loc_client.service_is_ready() or self.global_loc_client.wait_for_service(timeout_sec=1.0):
+            try:
+                self.global_loc_client.call_async(Empty.Request())
+            except Exception as exc:
+                self.get_logger().warn(f'AMCL global localization fallback call failed: {exc}')
+        with self._lock:
+            self.nav_state = 'low_confidence'
+            self._state_changed_at = time.monotonic()
+
     def _localize_worker(self) -> None:
         try:
             t0 = time.monotonic()
             match = self._run_lidar_scan_match()
-            if match is None or self._localize_cancel.is_set():
-                self.get_logger().warn('LiDAR scan-match could not converge (insufficient scan rays)')
+            if self._localize_cancel.is_set():
+                return
+            if match is None:
+                self._fallback_amcl_global_localization('LiDAR scan-match had insufficient scan rays')
                 return
 
-            wx, wy, wyaw, score = match
+            wx, wy, wyaw, score, margin = match
             elapsed = time.monotonic() - t0
+            low_score = score < self.min_scan_match_score
+            ambiguous = margin < self.min_scan_match_margin
+            if low_score or ambiguous:
+                self._fallback_amcl_global_localization(
+                    f'LiDAR scan-match below gate (score={score:.3f} < {self.min_scan_match_score:.2f} '
+                    f'or margin={margin:.3f} < {self.min_scan_match_margin:.2f})'
+                )
+                return
+
             self._publish_initial_pose(wx, wy, wyaw)
 
             with self._lock:
@@ -847,7 +960,8 @@ class TrackMateApiNode(Node):
             self._save_last_pose(force=True)
             self.get_logger().info(
                 f'LiDAR scan-match locked in {elapsed:.2f}s! '
-                f'room={room_id} pose=({wx:.2f}, {wy:.2f}, yaw={math.degrees(wyaw):.0f}deg) score={score:.3f}'
+                f'room={room_id} pose=({wx:.2f}, {wy:.2f}, yaw={math.degrees(wyaw):.0f}deg) '
+                f'score={score:.3f} margin={margin:.3f}'
             )
         finally:
             with self._lock:
@@ -916,10 +1030,19 @@ class TrackMateApiNode(Node):
 
             def do_POST(self) -> None:
                 path = urllib.parse.urlparse(self.path).path.rstrip('/')
-                # Drain any request body cleanly
-                length = int(self.headers.get('Content-Length', '0') or '0')
-                if length > 0:
-                    self.rfile.read(length)
+                # Safely parse & drain request body
+                raw_len = self.headers.get('Content-Length')
+                if raw_len is not None and raw_len.strip() != '':
+                    try:
+                        length = int(raw_len.strip())
+                    except ValueError:
+                        self._send_json(400, {'ok': False, 'error': 'Invalid Content-Length header'})
+                        return
+                    if length < 0 or length > MAX_HTTP_BODY_BYTES:
+                        self._send_json(400, {'ok': False, 'error': 'Content-Length out of bounds'})
+                        return
+                    if length > 0:
+                        self.rfile.read(length)
 
                 if path.startswith('/api/go/'):
                     room = urllib.parse.unquote(path[len('/api/go/'):])
