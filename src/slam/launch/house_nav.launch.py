@@ -24,6 +24,7 @@ def launch_setup(context):
     auto_localize = LaunchConfiguration('auto_localize', default='true').perform(context)
     enable_api = LaunchConfiguration('enable_api', default='true').perform(context)
     api_port = int(LaunchConfiguration('api_port', default='8090').perform(context))
+    api_token = LaunchConfiguration('api_token', default=os.environ.get('TRACKMATE_API_TOKEN', '')).perform(context)
     use_joy = LaunchConfiguration('use_joy', default='false').perform(context)
     sim = LaunchConfiguration('sim', default='false').perform(context)
     master_name = LaunchConfiguration('master_name', default=os.environ.get('MASTER', '/')).perform(context)
@@ -220,6 +221,7 @@ def launch_setup(context):
             output='screen',
             parameters=[{
                 'port': api_port,
+                'api_token': api_token,
                 'rooms_yaml': rooms_yaml,
                 'map_yaml': map_yaml,
                 'last_pose_yaml': last_pose_yaml,
@@ -236,6 +238,7 @@ def launch_setup(context):
         DeclareLaunchArgument('auto_localize', default_value='true'),
         DeclareLaunchArgument('enable_api', default_value='true'),
         DeclareLaunchArgument('api_port', default_value='8090'),
+        DeclareLaunchArgument('api_token', default_value=os.environ.get('TRACKMATE_API_TOKEN', '')),
         DeclareLaunchArgument('use_joy', default_value='false'),
         DeclareLaunchArgument('sim', default_value='false'),
         DeclareLaunchArgument('master_name', default_value=master_name),

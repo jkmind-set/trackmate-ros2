@@ -19,6 +19,7 @@ Endpoints:
 """
 from __future__ import annotations
 
+import hmac
 import json
 import math
 import os
@@ -64,6 +65,7 @@ MAX_HTTP_BODY_BYTES = 65536
 BATTERY_MIN_MV = 6900
 BATTERY_MAX_MV = 8400
 LOW_BATTERY_PCT = 20
+DEFAULT_BATTERY_STALE_SEC = 15.0
 
 
 def battery_mv_to_pct(mv: int) -> int:
@@ -209,6 +211,8 @@ class TrackMateApiNode(Node):
         self.declare_parameter('auto_localize', False)
         self.declare_parameter('min_scan_match_score', DEFAULT_MIN_SCAN_MATCH_SCORE)
         self.declare_parameter('min_scan_match_margin', DEFAULT_MIN_SCAN_MATCH_MARGIN)
+        self.declare_parameter('api_token', os.environ.get('TRACKMATE_API_TOKEN', ''))
+        self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
 
@@ -220,6 +224,8 @@ class TrackMateApiNode(Node):
         self.auto_localize = bool(self.get_parameter('auto_localize').value)
         self.min_scan_match_score = float(self.get_parameter('min_scan_match_score').value)
         self.min_scan_match_margin = float(self.get_parameter('min_scan_match_margin').value)
+        self.api_token = str(self.get_parameter('api_token').value).strip()
+        self.battery_stale_sec = float(self.get_parameter('battery_stale_sec').value)
         self.map_frame = str(self.get_parameter('map_frame').value)
         self.base_frame = str(self.get_parameter('base_frame').value)
 
@@ -492,6 +498,16 @@ class TrackMateApiNode(Node):
                 self.target_room = None
                 self.distance_remaining = None
 
+            # Expire stale battery readings so a wedged topic doesn't freeze a false %
+            batt_fresh = (
+                self.battery_mv is not None
+                and self.battery_updated_at > 0.0
+                and (now - self.battery_updated_at) <= self.battery_stale_sec
+            )
+            batt_mv = self.battery_mv if batt_fresh else None
+            batt_pct = self.battery_pct if batt_fresh else None
+            batt_stale = self.battery_mv is not None and not batt_fresh
+
             # Decay cmd_vel if stale (> 1.5s since last command)
             vel_fresh = (now - self.cmd_updated_at) < 1.5
             lin_x = self.linear_x if vel_fresh else 0.0
@@ -502,7 +518,7 @@ class TrackMateApiNode(Node):
             room_label = room_id.replace('_', ' ').title() if room_id else 'Unknown'
             target_label = self.target_room.replace('_', ' ').title() if self.target_room else None
 
-            low_battery = self.battery_pct is not None and self.battery_pct < LOW_BATTERY_PCT
+            low_battery = batt_pct is not None and batt_pct < LOW_BATTERY_PCT
             recent_recovery = self.nav_state == 'navigating' and (now - self._last_recovery_at) < 4.5
             moving = self.localizing or self.nav_state in ('navigating', 'recovering') or self.exploring or cmd_moving
 
@@ -543,7 +559,7 @@ class TrackMateApiNode(Node):
                 status_text = f'Driving · {room_label}'
             elif low_battery:
                 mood = 'sleepy'
-                v_str = f'{self.battery_mv / 1000.0:.2f} V' if self.battery_mv else ''
+                v_str = f'{batt_mv / 1000.0:.2f} V' if batt_mv else ''
                 status_text = f'Low battery · {v_str}'.strip(' ·')
             else:
                 mood = 'idle'
@@ -555,9 +571,10 @@ class TrackMateApiNode(Node):
             return {
                 'online': True,
                 'demo': False,
-                'battery_mv': self.battery_mv,
-                'battery_v': round(self.battery_mv / 1000.0, 2) if self.battery_mv else None,
-                'battery_pct': self.battery_pct,
+                'battery_mv': batt_mv,
+                'battery_v': round(batt_mv / 1000.0, 2) if batt_mv else None,
+                'battery_pct': batt_pct,
+                'battery_stale': batt_stale,
                 'low_battery': low_battery,
                 'room': room_id,
                 'room_label': room_label,
@@ -1005,11 +1022,22 @@ class TrackMateApiNode(Node):
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _is_authorized(self) -> bool:
+                expected = node.api_token
+                if not expected:
+                    return True
+                auth = self.headers.get('Authorization', '').strip()
+                if auth.lower().startswith('bearer '):
+                    provided = auth[7:].strip()
+                else:
+                    provided = self.headers.get('X-TrackMate-Token', '').strip()
+                return bool(provided) and hmac.compare_digest(provided, expected)
+
             def do_OPTIONS(self) -> None:
                 self.send_response(204)
                 self.send_header('Access-Control-Allow-Origin', '*')
                 self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-                self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+                self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-TrackMate-Token')
                 self.end_headers()
 
             def do_GET(self) -> None:
@@ -1030,6 +1058,9 @@ class TrackMateApiNode(Node):
 
             def do_POST(self) -> None:
                 path = urllib.parse.urlparse(self.path).path.rstrip('/')
+                if not self._is_authorized():
+                    self._send_json(401, {'ok': False, 'error': 'Unauthorized'})
+                    return
                 # Safely parse & drain request body
                 raw_len = self.headers.get('Content-Length')
                 if raw_len is not None and raw_len.strip() != '':
