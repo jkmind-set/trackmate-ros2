@@ -38,7 +38,7 @@ Voice/Text → LLM planner → Task manager → Nav2 / Vision / Motion → Mento
 | Battery | Upgraded 7.4 V 2S, 5000 mAh LiPo battery with BMS (`6.90 V` cutoff – `8.40 V` full charge; ~2+ hours active runtime, upgraded from stock 2200 mAh) |
 | Storage | Lexar NM610 PRO 500 GB NVMe SSD (standalone PCIe boot, microSD removed) |
 | Networking | Dual-band Wi-Fi and Ethernet |
-| Control interfaces | WonderROS iOS/Android app, gamepad/handle, and PC remote desktop, VNC, RViz2, or SSH |
+| Control interfaces | WonderROS iOS/Android app, **[rasp-display](https://github.com/jkmind-set/rasp-display)** 480×320 desk touchscreen companion, gamepad/handle, PC remote desktop, VNC, RViz2, or SSH |
 | Product software | Raspberry Pi OS or Ubuntu 22.04 LTS host running the `MentorPi` ROS 2 Humble Docker container |
 | Programming languages | Python and C/C++ |
 | Package weight and dimensions | Approximately 3.2 kg; 397 × 244 × 220 mm (L × W × H) |
@@ -58,7 +58,7 @@ This repository is the `/home/ubuntu/ros2_ws` workspace containing **17 ROS 2 pa
 | `ros_robot_controller_msgs` | `src/driver/ros_robot_controller_msgs` | Custom ROS 2 messages and services for the RRCLite STM32 board |
 | `sdk` | `src/driver/sdk` | Shared Python utilities (PID, common math, colour spaces, FPS counters) |
 | `mentorpi_description` | `src/simulations/mentorpi_description` | Robot URDF/Xacro models (`mentorpi.xacro`, `tank.xacro`, `depth_cam.xacro`), STL meshes, and RViz configs |
-| `slam` | `src/slam` | 2D SLAM (`slam.launch.py`) and 3D RTAB-Map VSLAM (`rtabmap_slam.launch.py`) plus saved occupancy grid maps (`maps/map_01.*`) |
+| `slam` | `src/slam` | 2D SLAM (`slam.launch.py`), autonomous frontier exploration (`autonomous_slam.launch.py`, `frontier_explorer`), frozen-map named-room Nav2 (`house_nav.launch.py`, `go_to_room`, `maps/house.*`, `maps/house_rooms.yaml`), companion HTTP API (`trackmate_api`), and 3D RTAB-Map VSLAM (`rtabmap_slam.launch.py`) |
 | `navigation` | `src/navigation` | Nav2 2D navigation (`navigation.launch.py`) and 3D RTAB-Map navigation (`rtabmap_navigation.launch.py`) |
 | `app` | `src/app` | High-level application service nodes: LiDAR obstacle avoidance/following/guard, line following, object tracking, hand gesture, and AR |
 | `example` | `src/example` | Standalone vision & autonomy demos (OpenCV, MediaPipe, QRcode, YOLOv5 demos, self-driving, color/body tracking) |
@@ -147,21 +147,56 @@ ros2 service call /object_tracking/set_running std_srvs/srv/SetBool "{data: True
 
 ### SLAM & Autonomous Navigation
 ```bash
-# 2D SLAM mapping
+# Autonomous 2D frontier exploration (auto_start:=false for safety; start via service)
+ros2 launch slam autonomous_slam.launch.py map_name:=house auto_start:=false
+ros2 service call /frontier_explorer/start std_srvs/srv/Trigger {}
+ros2 service call /frontier_explorer/stop std_srvs/srv/Trigger {}
+
+# Frozen-map house navigation (AMCL + Tank-tuned Nav2 + instant LiDAR room discovery + HTTP API)
+ros2 launch slam house_nav.launch.py map_name:=house start_room:=auto auto_localize:=true
+
+# Send TrackMate to a named room from src/slam/maps/house_rooms.yaml
+ros2 run slam go_to_room --list
+ros2 run slam go_to_room kitchen
+ros2 run slam go_to_room study
+
+# Manual 2D SLAM / 3D RTAB-Map VSLAM
 ros2 launch slam slam.launch.py
-
-# Save 2D map to src/slam/maps/map_01
-cd ~/ros2_ws/src/slam/maps && ros2 run nav2_map_server map_saver_cli -f "map_01" --ros-args -p map_subscribe_transient_local:=true
-
-# 3D RTAB-Map VSLAM
 ros2 launch slam rtabmap_slam.launch.py
-
-# 2D Nav2 Navigation (using saved map_01)
-ros2 launch navigation navigation.launch.py map:=map_01
-
-# 3D RTAB-Map Navigation
-ros2 launch navigation rtabmap_navigation.launch.py
 ```
+
+#### Automatic Room Discovery & Pose Persistence
+- **Last-pose persistence:** `trackmate_api` periodically saves converged AMCL poses to `/home/ubuntu/.trackmate_last_pose.yaml`; launching `house_nav.launch.py` with `start_room:=auto` resumes from that saved pose.
+- **Instant LiDAR localization (`POST /api/localize` / `auto_localize:=true`):** Performs coarse-to-fine 2D correlative scan-matching against `maps/house.pgm` using a Gaussian wall distance field and dual-point ray-consistency check (~0.1 s on Pi 5). Matches are gated on both confidence score (`>= 0.60`) and separation margin over the runner-up peak (`>= 0.05`); ambiguous or low-confidence scans fall back safely to AMCL `/reinitialize_global_localization` instead of seeding a false pose.
+
+### Companion Display Integration (`rasp-display`)
+
+TrackMate pairs over home Wi-Fi with **[jkmind-set/rasp-display](https://github.com/jkmind-set/rasp-display)** — a Raspberry Pi 5 + 3.5" 480×320 SPI touchscreen desk companion that runs as a photo frame when TrackMate is powered off and automatically wakes into TrackMate's expressive Robot Face, 3×2 room selector, E-STOP, and live floorplan when TrackMate is online.
+
+```text
+TrackMate (ROS 2 Humble)                              rasp-display (Desk Pi 5 · 480×320)
+┌────────────────────────────────────────┐            ┌──────────────────────────────────────┐
+│ Nav2 + AMCL + sclidar + RRC Controller │            │ FastAPI proxy + cached room/map meta │
+│            │                           │  Wi-Fi     │            │                         │
+│   trackmate_api (stdlib HTTP :8090) ───┼─HTTP/JSON─▶│  480×320 SPI-safe Firefox Kiosk      │
+│   (Bearer token auth on POST)          │            │  (Robot Face ↔ 3×2 Rooms ↔ Mini-Map) │
+└────────────────────────────────────────┘            └──────────────────────────────────────┘
+```
+
+`trackmate_api` (`ros2 run slam trackmate_api`) starts automatically with `house_nav.launch.py` and `autonomous_slam.launch.py` (`enable_api:=true`, `api_port:=8090`) and exposes:
+
+| Method & Endpoint | Purpose |
+| --- | --- |
+| `GET /api/health` | Liveness check |
+| `GET /api/status` | Live battery (`mV`/`%` with 15 s staleness expiry), voltage-curve charging detection, AMCL/TF pose, nearest room, Nav2 progress, and expressive `mood` |
+| `GET /api/rooms` | Named rooms from `src/slam/maps/house_rooms.yaml` + map metadata |
+| `GET /api/map.png` | Dark-themed PNG rendered directly from `src/slam/maps/house.pgm` (pure Python stdlib) |
+| `POST /api/go/<room>` | Async Nav2 `NavigateToPose` dispatch with goal-sequence race protection |
+| `POST /api/stop` | Emergency stop: cancels Nav2 goal, stops explorer, and sends a sustained 0.6 s zero-`Twist` burst |
+| `POST /api/localize` | Runs gated LiDAR scan-matching (with AMCL global localization fallback) |
+| `POST /api/explore/{start\|stop}` | Triggers `/frontier_explorer/{start\|stop}` |
+
+**Securing `POST` endpoints:** Create a `chmod 600` token file at `/home/ubuntu/.trackmate_api_token` inside the `MentorPi` container (or pass `TRACKMATE_API_TOKEN` / `api_token:=...`), and set the matching `trackmate.api_token` in `rasp-display`'s `config.json`. All `POST` requests then require `Authorization: Bearer <token>` (or `X-TrackMate-Token`). Keep token files out of Git.
 
 ### LLM / VLLM Demos (`large_models`)
 Configure your API keys in `src/large_models/large_models/config.py`, then run:
@@ -178,8 +213,9 @@ ros2 launch large_models vllm_navigation.launch.py map:=map_01
 
 - [x] Establish repository packages for the confirmed ROS 2 Humble platform
 - [x] Chassis bringup and teleop (`bringup`, `controller`, `peripherals`)
-- [x] SLAM mapping (`slam` — 2D & 3D RTAB-Map)
-- [x] Nav2 autonomous navigation (`navigation`)
+- [x] SLAM mapping (`slam` — autonomous 2D frontier exploration + whole-house map & 3D RTAB-Map)
+- [x] Nav2 autonomous navigation (`house_nav.launch.py`, named rooms, instant LiDAR localization, tank-tuned DWB)
+- [x] Desk companion display integration (`trackmate_api` ↔ [rasp-display](https://github.com/jkmind-set/rasp-display))
 - [x] Vision nodes (`yolov5_ros2`, `app`, `example`)
 - [x] LLM / VLLM task planner baseline (`large_models`)
-- [ ] Custom TrackMate end-to-end autonomy & voice task manager integration
+- [ ] Custom TrackMate end-to-end voice task manager integration
