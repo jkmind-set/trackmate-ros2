@@ -21,6 +21,8 @@ def launch_setup(context):
     auto_start = LaunchConfiguration('auto_start', default='false').perform(context)
     map_name = LaunchConfiguration('map_name', default='room_01').perform(context)
     return_home = LaunchConfiguration('return_home', default='true').perform(context)
+    enable_api = LaunchConfiguration('enable_api', default='true').perform(context)
+    api_port = int(LaunchConfiguration('api_port', default='8090').perform(context))
     use_joy = LaunchConfiguration('use_joy', default='false').perform(context)
     sim = LaunchConfiguration('sim', default='false').perform(context)
     master_name = LaunchConfiguration('master_name', default=os.environ.get('MASTER', '/')).perform(context)
@@ -172,22 +174,40 @@ def launch_setup(context):
         }],
     )
 
-    bringup_group = GroupAction(
-        actions=[
-            SetEnvironmentVariable('RCUTILS_LOGGING_BUFFERED_STREAM', '1'),
-            PushRosNamespace(robot_name),
-            base_launch,
-            TimerAction(period=6.0, actions=[slam_launch]),
-            TimerAction(period=9.0, actions=[nav2_container]),
-            TimerAction(period=12.0, actions=[nav2_nodes]),
-            TimerAction(period=18.0, actions=[explorer_node]),
-        ]
-    )
+    group_actions = [
+        SetEnvironmentVariable('RCUTILS_LOGGING_BUFFERED_STREAM', '1'),
+        PushRosNamespace(robot_name),
+        base_launch,
+        TimerAction(period=6.0, actions=[slam_launch]),
+        TimerAction(period=9.0, actions=[nav2_container]),
+        TimerAction(period=12.0, actions=[nav2_nodes]),
+        TimerAction(period=18.0, actions=[explorer_node]),
+    ]
+
+    if enable_api.lower() == 'true':
+        api_node = Node(
+            package='slam',
+            executable='trackmate_api',
+            name='trackmate_api',
+            output='screen',
+            parameters=[{
+                'port': api_port,
+                'rooms_yaml': os.path.join(maps_dir, 'house_rooms.yaml'),
+                'map_yaml': os.path.join(maps_dir, 'house.yaml'),
+                'map_frame': map_frame,
+                'base_frame': base_frame,
+            }],
+        )
+        group_actions.append(TimerAction(period=19.0, actions=[api_node]))
+
+    bringup_group = GroupAction(actions=group_actions)
 
     return [
         DeclareLaunchArgument('auto_start', default_value='false'),
         DeclareLaunchArgument('map_name', default_value='room_01'),
         DeclareLaunchArgument('return_home', default_value='true'),
+        DeclareLaunchArgument('enable_api', default_value='true'),
+        DeclareLaunchArgument('api_port', default_value='8090'),
         DeclareLaunchArgument('use_joy', default_value='false'),
         DeclareLaunchArgument('sim', default_value='false'),
         DeclareLaunchArgument('master_name', default_value=master_name),

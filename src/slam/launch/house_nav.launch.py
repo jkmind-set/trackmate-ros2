@@ -21,6 +21,8 @@ def launch_setup(context):
     compiled = os.environ.get('need_compile', 'False')
     map_name = LaunchConfiguration('map_name', default='house').perform(context)
     start_room = LaunchConfiguration('start_room', default='hallway').perform(context)
+    enable_api = LaunchConfiguration('enable_api', default='true').perform(context)
+    api_port = int(LaunchConfiguration('api_port', default='8090').perform(context))
     use_joy = LaunchConfiguration('use_joy', default='false').perform(context)
     sim = LaunchConfiguration('sim', default='false').perform(context)
     master_name = LaunchConfiguration('master_name', default=os.environ.get('MASTER', '/')).perform(context)
@@ -190,20 +192,36 @@ def launch_setup(context):
         ],
     )
 
-    bringup_group = GroupAction(
-        actions=[
-            SetEnvironmentVariable('RCUTILS_LOGGING_BUFFERED_STREAM', '1'),
-            PushRosNamespace(robot_name),
-            base_launch,
-            TimerAction(period=6.0, actions=[nav2_container]),
-            TimerAction(period=9.0, actions=[localization_nodes]),
-            TimerAction(period=13.0, actions=[navigation_nodes]),
-        ]
-    )
+    group_actions = [
+        SetEnvironmentVariable('RCUTILS_LOGGING_BUFFERED_STREAM', '1'),
+        PushRosNamespace(robot_name),
+        base_launch,
+        TimerAction(period=6.0, actions=[nav2_container]),
+        TimerAction(period=9.0, actions=[localization_nodes]),
+        TimerAction(period=13.0, actions=[navigation_nodes]),
+    ]
+
+    if enable_api.lower() == 'true':
+        api_node = Node(
+            package='slam',
+            executable='trackmate_api',
+            name='trackmate_api',
+            output='screen',
+            parameters=[{
+                'port': api_port,
+                'rooms_yaml': rooms_yaml,
+                'map_yaml': map_yaml,
+            }],
+        )
+        group_actions.append(TimerAction(period=15.0, actions=[api_node]))
+
+    bringup_group = GroupAction(actions=group_actions)
 
     return [
         DeclareLaunchArgument('map_name', default_value='house'),
         DeclareLaunchArgument('start_room', default_value='hallway'),
+        DeclareLaunchArgument('enable_api', default_value='true'),
+        DeclareLaunchArgument('api_port', default_value='8090'),
         DeclareLaunchArgument('use_joy', default_value='false'),
         DeclareLaunchArgument('sim', default_value='false'),
         DeclareLaunchArgument('master_name', default_value=master_name),
