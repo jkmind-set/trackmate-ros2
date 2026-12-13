@@ -56,6 +56,7 @@ except ImportError:  # pragma: no cover
 DEFAULT_ROOMS_YAML = '/home/ubuntu/ros2_ws/src/slam/maps/house_rooms.yaml'
 DEFAULT_MAP_YAML = '/home/ubuntu/ros2_ws/src/slam/maps/house.yaml'
 DEFAULT_LAST_POSE_YAML = '/home/ubuntu/.trackmate_last_pose.yaml'
+DEFAULT_TOKEN_FILE = '/home/ubuntu/.trackmate_api_token'
 DEFAULT_PORT = 8090
 DEFAULT_MIN_SCAN_MATCH_SCORE = 0.60
 DEFAULT_MIN_SCAN_MATCH_MARGIN = 0.05
@@ -212,6 +213,7 @@ class TrackMateApiNode(Node):
         self.declare_parameter('min_scan_match_score', DEFAULT_MIN_SCAN_MATCH_SCORE)
         self.declare_parameter('min_scan_match_margin', DEFAULT_MIN_SCAN_MATCH_MARGIN)
         self.declare_parameter('api_token', os.environ.get('TRACKMATE_API_TOKEN', ''))
+        self.declare_parameter('api_token_file', DEFAULT_TOKEN_FILE)
         self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
@@ -225,6 +227,13 @@ class TrackMateApiNode(Node):
         self.min_scan_match_score = float(self.get_parameter('min_scan_match_score').value)
         self.min_scan_match_margin = float(self.get_parameter('min_scan_match_margin').value)
         self.api_token = str(self.get_parameter('api_token').value).strip()
+        token_file = str(self.get_parameter('api_token_file').value).strip()
+        if not self.api_token and token_file and os.path.isfile(token_file):
+            try:
+                with open(token_file, 'r', encoding='utf-8') as tf:
+                    self.api_token = tf.read().strip()
+            except Exception as exc:
+                self.get_logger().warn(f'Could not read api_token_file {token_file}: {exc}')
         self.battery_stale_sec = float(self.get_parameter('battery_stale_sec').value)
         self.map_frame = str(self.get_parameter('map_frame').value)
         self.base_frame = str(self.get_parameter('base_frame').value)
@@ -312,7 +321,8 @@ class TrackMateApiNode(Node):
         self._http_thread.start()
         self.get_logger().info(
             f'TrackMate API listening on http://{self.bind_host}:{self.port} '
-            f'({len(self.rooms)} rooms loaded, map={"ok" if self.map_png else "missing"})'
+            f'({len(self.rooms)} rooms loaded, map={"ok" if self.map_png else "missing"}, '
+            f'post_auth={"enabled" if self.api_token else "open"})'
         )
 
     def _load_rooms(self) -> None:
