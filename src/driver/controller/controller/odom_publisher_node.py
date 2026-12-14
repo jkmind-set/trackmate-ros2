@@ -180,18 +180,24 @@ class Controller(Node):
         self.pose_pub.publish(pose)
 
     def app_cmd_vel_callback(self, msg):
-        if msg.linear.x > 0.2:
-            msg.linear.x = 0.2
-        if msg.linear.x < -0.2:
-            msg.linear.x = -0.2
+        if msg.linear.x > 0.35:
+            msg.linear.x = 0.35
+        if msg.linear.x < -0.35:
+            msg.linear.x = -0.35
         if msg.linear.y > 0.2:
             msg.linear.y = 0.2
         if msg.linear.y < -0.2:
             msg.linear.y = -0.2
-        if msg.angular.z > 0.5:
-            msg.angular.z = 0.5
-        if msg.angular.z < -0.5:
-            msg.angular.z = -0.5
+        if msg.angular.z > 0.75:
+            msg.angular.z = 0.75
+        if msg.angular.z < -0.75:
+            msg.angular.z = -0.75
+        # Breakaway floor for MentorPi_Tank rubber treads (prevents 0.05 m/s Nav2 backups / slow pivots from buzzing in place)
+        if self.machine_type == 'MentorPi_Tank':
+            if 0.005 < abs(msg.linear.x) < 0.16 and abs(msg.angular.z) < 0.05:
+                msg.linear.x = 0.16 if msg.linear.x > 0 else -0.16
+            if 0.01 < abs(msg.angular.z) < 0.35 and abs(msg.linear.x) < 0.05:
+                msg.angular.z = 0.35 if msg.angular.z > 0 else -0.35
         self.cmd_vel_callback(msg)
     
     def acker_cmd_vel_callback(self, msg):
