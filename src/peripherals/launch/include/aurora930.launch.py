@@ -1,4 +1,5 @@
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch import LaunchDescription
 from launch.substitutions import LaunchConfiguration
 
@@ -9,11 +10,11 @@ def generate_launch_description():
             executable="aurora930_node",
             namespace="aurora",
             parameters=[
-                {"rgb_enable": LaunchConfiguration('rgb_enable', default=True),
-                 "ir_enable": LaunchConfiguration('ir_enable', default=True),
-                 "depth_enable": LaunchConfiguration('depth_enable', default=True),
-                 "rgbd_enable": LaunchConfiguration('rgbd_enable', default=True),
-                 "point_cloud_enable": LaunchConfiguration('point_cloud_enable', default=True),
+                {"rgb_enable": ParameterValue(LaunchConfiguration('rgb_enable', default='true'), value_type=bool),
+                 "ir_enable": ParameterValue(LaunchConfiguration('ir_enable', default='true'), value_type=bool),
+                 "depth_enable": ParameterValue(LaunchConfiguration('depth_enable', default='true'), value_type=bool),
+                 "rgbd_enable": ParameterValue(LaunchConfiguration('rgbd_enable', default='true'), value_type=bool),
+                 "point_cloud_enable": ParameterValue(LaunchConfiguration('point_cloud_enable', default='true'), value_type=bool),
                  "boot_order": LaunchConfiguration('boot_order', default=1),
                  "ir_fps": LaunchConfiguration('ir_fps', default=12),
                  "rgb_fps": LaunchConfiguration('rgb_fps', default=15),

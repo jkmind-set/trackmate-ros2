@@ -25,6 +25,9 @@ def launch_setup(context):
     enable_api = LaunchConfiguration('enable_api', default='true').perform(context)
     api_port = int(LaunchConfiguration('api_port', default='8090').perform(context))
     api_token = LaunchConfiguration('api_token', default=os.environ.get('TRACKMATE_API_TOKEN', '')).perform(context)
+    enable_camera_stream = LaunchConfiguration('enable_camera_stream', default='true').perform(context)
+    camera_stream_port = int(LaunchConfiguration('camera_stream_port', default='8080').perform(context))
+    camera_rgb_only = LaunchConfiguration('camera_rgb_only', default='true').perform(context)
     use_joy = LaunchConfiguration('use_joy', default='false').perform(context)
     sim = LaunchConfiguration('sim', default='false').perform(context)
     master_name = LaunchConfiguration('master_name', default=os.environ.get('MASTER', '/')).perform(context)
@@ -83,6 +86,7 @@ def launch_setup(context):
         launch_arguments={
             'sim': sim,
             'use_joy': use_joy,
+            'camera_rgb_only': camera_rgb_only,
             'master_name': master_name,
             'robot_name': robot_name,
         }.items(),
@@ -213,6 +217,20 @@ def launch_setup(context):
         TimerAction(period=13.0, actions=[navigation_nodes]),
     ]
 
+    if enable_camera_stream.lower() == 'true':
+        video_server_node = Node(
+            package='web_video_server',
+            executable='web_video_server',
+            name='web_video_server',
+            output='screen',
+            parameters=[{
+                'port': camera_stream_port,
+                'default_stream_type': 'mjpeg',
+                'ros_threads': 2,
+            }],
+        )
+        group_actions.append(TimerAction(period=8.0, actions=[video_server_node]))
+
     if enable_api.lower() == 'true':
         api_node = Node(
             package='slam',
@@ -239,6 +257,9 @@ def launch_setup(context):
         DeclareLaunchArgument('enable_api', default_value='true'),
         DeclareLaunchArgument('api_port', default_value='8090'),
         DeclareLaunchArgument('api_token', default_value=os.environ.get('TRACKMATE_API_TOKEN', '')),
+        DeclareLaunchArgument('enable_camera_stream', default_value='true'),
+        DeclareLaunchArgument('camera_stream_port', default_value='8080'),
+        DeclareLaunchArgument('camera_rgb_only', default_value='true'),
         DeclareLaunchArgument('use_joy', default_value='false'),
         DeclareLaunchArgument('sim', default_value='false'),
         DeclareLaunchArgument('master_name', default_value=master_name),

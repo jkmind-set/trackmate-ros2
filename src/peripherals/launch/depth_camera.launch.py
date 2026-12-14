@@ -25,6 +25,11 @@ def generate_launch_description():
         default_value='false'
     )
 
+    ir_enable_arg = DeclareLaunchArgument('ir_enable', default_value='true')
+    depth_enable_arg = DeclareLaunchArgument('depth_enable', default_value='true')
+    rgbd_enable_arg = DeclareLaunchArgument('rgbd_enable', default_value='true')
+    point_cloud_enable_arg = DeclareLaunchArgument('point_cloud_enable', default_value='true')
+
     if compiled == 'True':
         peripherals_package_path = get_package_share_directory('peripherals')
     else:
@@ -43,6 +48,10 @@ def generate_launch_description():
             launch_arguments={
                 'camera_name': LaunchConfiguration('depth_camera_name'),
                 'tf_prefix': LaunchConfiguration('tf_prefix'),
+                'ir_enable': LaunchConfiguration('ir_enable'),
+                'depth_enable': LaunchConfiguration('depth_enable'),
+                'rgbd_enable': LaunchConfiguration('rgbd_enable'),
+                'point_cloud_enable': LaunchConfiguration('point_cloud_enable'),
             }.items())
     else:
         camera_launch = GroupAction([
@@ -73,6 +82,10 @@ def generate_launch_description():
         depth_camera_name_arg,
         tf_prefix_arg,
         app_arg,
+        ir_enable_arg,
+        depth_enable_arg,
+        rgbd_enable_arg,
+        point_cloud_enable_arg,
         camera_launch
     ])
 

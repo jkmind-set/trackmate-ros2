@@ -12,6 +12,7 @@ def launch_setup(context):
     sim = LaunchConfiguration('sim', default='true').perform(context)
     use_joy = LaunchConfiguration('use_joy', default='true').perform(context)
     use_depth_camera = LaunchConfiguration('use_depth_camera', default='false')
+    camera_rgb_only = LaunchConfiguration('camera_rgb_only', default='false').perform(context)
     master_name = LaunchConfiguration('master_name', default='/').perform(context)
     robot_name = LaunchConfiguration('robot_name', default='/').perform(context)
     depth_camera_name = LaunchConfiguration('depth_camera_name', default='depth_cam').perform(context)
@@ -23,6 +24,7 @@ def launch_setup(context):
     depth_camera_name_arg = DeclareLaunchArgument('depth_camera_name', default_value=depth_camera_name)
     use_joy_arg = DeclareLaunchArgument('use_joy', default_value=use_joy)
     use_depth_camera_arg = DeclareLaunchArgument('use_depth_camera', default_value=use_depth_camera)
+    camera_rgb_only_arg = DeclareLaunchArgument('camera_rgb_only', default_value=camera_rgb_only)
     action_name_arg = DeclareLaunchArgument('action_name', default_value=action_name)
 
     max_linear_sim = '0.7'
@@ -67,12 +69,17 @@ def launch_setup(context):
         }.items()
     )
 
+    depth_aux_enable = 'false' if camera_rgb_only.lower() == 'true' else 'true'
     depth_camera_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(peripherals_package_path, 'launch/depth_camera.launch.py')),
         launch_arguments={
             'depth_camera_name': depth_camera_name,
             'tf_prefix': frame_prefix,
+            'ir_enable': depth_aux_enable,
+            'depth_enable': depth_aux_enable,
+            'rgbd_enable': depth_aux_enable,
+            'point_cloud_enable': depth_aux_enable,
         }.items(),
     )
 
@@ -113,6 +120,7 @@ def launch_setup(context):
             depth_camera_name_arg,
             use_joy_arg,
             use_depth_camera_arg,
+            camera_rgb_only_arg,
             action_name_arg,
             controller_launch,
             
