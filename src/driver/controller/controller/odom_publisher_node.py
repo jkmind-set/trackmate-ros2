@@ -192,12 +192,13 @@ class Controller(Node):
             msg.angular.z = 0.75
         if msg.angular.z < -0.75:
             msg.angular.z = -0.75
-        # Breakaway floor for MentorPi_Tank rubber treads (prevents 0.05 m/s Nav2 backups / slow pivots from buzzing in place)
+        # Proportional breakaway floor for MentorPi_Tank rubber treads (preserves curve radius on slow turns & backups)
         if self.machine_type == 'MentorPi_Tank':
-            if 0.005 < abs(msg.linear.x) < 0.16 and abs(msg.angular.z) < 0.05:
-                msg.linear.x = 0.16 if msg.linear.x > 0 else -0.16
-            if 0.01 < abs(msg.angular.z) < 0.35 and abs(msg.linear.x) < 0.05:
-                msg.angular.z = 0.35 if msg.angular.z > 0 else -0.35
+            effort = max(abs(msg.linear.x) / 0.16, abs(msg.angular.z) / 0.35)
+            if 0.03 < effort < 1.0:
+                scale = 1.0 / effort
+                msg.linear.x *= scale
+                msg.angular.z *= scale
         self.cmd_vel_callback(msg)
     
     def acker_cmd_vel_callback(self, msg):
