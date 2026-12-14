@@ -867,12 +867,16 @@ class TrackMateApiNode(Node):
             except Exception:
                 return
 
-    def _run_lidar_scan_match(self) -> tuple[float, float, float, float, float] | None:
+    def _run_lidar_scan_match(
+        self,
+        center: tuple[float, float] | None = None,
+        radius_m: float | None = None,
+    ) -> tuple[float, float, float, float, float] | None:
         """Coarse-to-fine 2D correlative scan matching against house.pgm (~0.2s on Pi 5).
 
-        Uses a true Gaussian distance likelihood field + dual-point ray wall-penetration
-        penalty, refines the top-3 spatially distinct coarse peaks, and returns
-        (x, y, yaw, best_score, margin_over_second_peak) or None.
+        When center & radius_m are provided, restricts search to that local room neighborhood
+        to lock exact (x, y, yaw) without cross-room symmetry confusion.
+        Returns (x, y, yaw, best_score, margin_over_second_peak) or None.
         """
         if np is None or self._map_field is None or self._map_free is None or self._map_walls is None:
             return None
@@ -919,12 +923,20 @@ class TrackMateApiNode(Node):
             blocked = (walls[r1, c1] | walls[r2, c2]) & long_ray
             return (ep - 0.6 * blocked).mean(axis=1)
 
-        # Stage 1: Coarse search across entire house floor at 25cm x 5deg
-        ys, xs = np.where(free[::5, ::5])
+        # Stage 1: Coarse search across entire house floor (25cm) or local room neighborhood (15cm)
+        step = 3 if (center is not None and radius_m is not None) else 5
+        ys, xs = np.where(free[::step, ::step])
         if len(xs) == 0:
             return None
-        cand_c = xs * 5
-        cand_r = ys * 5
+        cand_c = xs * step
+        cand_r = ys * step
+        if center is not None and radius_m is not None:
+            sc = (center[0] - ox) / res
+            sr = (h - 1) - (center[1] - oy) / res
+            near = np.hypot(cand_c - sc, cand_r - sr) <= (radius_m / res)
+            if near.any():
+                cand_c = cand_c[near]
+                cand_r = cand_r[near]
 
         cell_best = np.full(len(cand_c), -1.0, dtype=np.float32)
         cell_deg = np.zeros(len(cand_c), dtype=np.int32)
@@ -1081,7 +1093,7 @@ class TrackMateApiNode(Node):
                 self.localizing = False
 
     def set_pose_room(self, room_raw: str) -> tuple[int, dict[str, Any]]:
-        """Manually seed AMCL /initialpose to a named room (e.g. when tucked in a charging corner)."""
+        """Seed AMCL /initialpose to a named room, refined with room-scoped LiDAR scan-match."""
         key = room_raw.strip().lower()
         key = self.aliases.get(key, key)
         if key not in self.rooms:
@@ -1091,14 +1103,20 @@ class TrackMateApiNode(Node):
         wx = float(target['x'])
         wy = float(target['y'])
         wyaw = float(target.get('yaw', 0.0))
+        refined_score: float | None = None
+
+        match = self._run_lidar_scan_match(center=(wx, wy), radius_m=1.8)
+        if match is not None and match[3] >= 0.45:
+            wx, wy, wyaw, refined_score, _ = match
+
         self._publish_initial_pose(wx, wy, wyaw)
 
         with self._lock:
             self.pose_x = wx
             self.pose_y = wy
             self.pose_yaw = wyaw
-            self.pose_uncertainty = 0.25
-            self.yaw_std = 0.2
+            self.pose_uncertainty = 0.20 if refined_score is not None else 0.30
+            self.yaw_std = 0.12 if refined_score is not None else 0.25
             self.pose_known = True
             self.pose_updated_at = time.monotonic()
             self.nav_state = 'localized'
@@ -1106,8 +1124,11 @@ class TrackMateApiNode(Node):
 
         self._save_last_pose(force=True)
         label = key.replace('_', ' ').title()
-        self.get_logger().info(f"HTTP API: Seeded AMCL pose to room '{key}' ({wx:.2f}, {wy:.2f})")
-        return 200, {'ok': True, 'room': key, 'message': f'Location set to {label}'}
+        self.get_logger().info(
+            f"HTTP API: Seeded AMCL pose to room '{key}' ({wx:.2f}, {wy:.2f}, "
+            f"yaw={math.degrees(wyaw):.0f}deg, score={refined_score})"
+        )
+        return 200, {'ok': True, 'room': key, 'message': f'Location locked in {label}'}
 
     def set_explore(self, start: bool) -> tuple[int, dict[str, Any]]:
         client = self.explore_start_client if start else self.explore_stop_client
