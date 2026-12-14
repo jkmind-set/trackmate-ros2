@@ -13,7 +13,8 @@ Endpoints:
   GET  /api/map.png         -> dark-themed PNG rendered from house.pgm
   POST /api/go/<room>       -> send Nav2 NavigateToPose goal to a named room
   POST /api/stop            -> emergency stop (cancel Nav2 goal + zero cmd_vel)
-  POST /api/localize        -> global AMCL localization ("Find Me" gentle spin)
+  POST /api/localize        -> global AMCL localization ("Find Me" scan-match)
+  POST /api/pose/<room>     -> manually seed AMCL pose to a named room
   POST /api/explore/start   -> start frontier_explorer (if running)
   POST /api/explore/stop    -> stop frontier_explorer (if running)
 """
@@ -61,6 +62,7 @@ DEFAULT_TOKEN_FILE = '/home/ubuntu/.trackmate_api_token'
 DEFAULT_PORT = 8090
 DEFAULT_MIN_SCAN_MATCH_SCORE = 0.60
 DEFAULT_MIN_SCAN_MATCH_MARGIN = 0.05
+MAX_CONFIDENT_POSE_UNCERTAINTY = 0.75
 MAX_HTTP_BODY_BYTES = 65536
 
 # 2S LiPo linear calibration (6900 mV = 0%, 8400 mV = 100%)
@@ -476,7 +478,7 @@ class TrackMateApiNode(Node):
             if not force:
                 if (now - self._last_pose_saved_at) < 5.0:
                     return
-                if self.pose_uncertainty is not None and self.pose_uncertainty > 0.35:
+                if self.pose_uncertainty is None or self.pose_uncertainty > 0.35:
                     return
             room_id, _ = self._nearest_room(self.pose_x, self.pose_y)
             payload = {
@@ -504,7 +506,7 @@ class TrackMateApiNode(Node):
             if has_scan and self._map_field is not None:
                 self._auto_localize_triggered = True
                 self.get_logger().info('auto_localize enabled: running instant LiDAR scan-matching...')
-                self.start_global_localization()
+                self.start_global_localization(from_auto=True)
 
     def _cmd_vel_cb(self, msg: Twist) -> None:
         with self._lock:
@@ -589,7 +591,11 @@ class TrackMateApiNode(Node):
             ang_z = self.angular_z if vel_fresh else 0.0
             cmd_moving = abs(lin_x) > 0.015 or abs(ang_z) > 0.06
 
-            room_id, room_dist = self._nearest_room(self.pose_x, self.pose_y) if self.pose_known else (None, None)
+            pose_confident = self.pose_known and (
+                self.pose_uncertainty is None
+                or self.pose_uncertainty <= MAX_CONFIDENT_POSE_UNCERTAINTY
+            )
+            room_id, room_dist = self._nearest_room(self.pose_x, self.pose_y) if pose_confident else (None, None)
             room_label = room_id.replace('_', ' ').title() if room_id else 'Unknown'
             target_label = self.target_room.replace('_', ' ').title() if self.target_room else None
 
@@ -667,7 +673,7 @@ class TrackMateApiNode(Node):
                     'x': round(self.pose_x, 3),
                     'y': round(self.pose_y, 3),
                     'yaw': round(self.pose_yaw, 3),
-                    'known': self.pose_known,
+                    'known': pose_confident,
                     'uncertainty': round(self.pose_uncertainty, 3) if self.pose_uncertainty is not None else None,
                 },
                 'velocity': {
@@ -989,7 +995,7 @@ class TrackMateApiNode(Node):
         msg.pose.covariance = cov
         self.initialpose_pub.publish(msg)
 
-    def start_global_localization(self) -> tuple[int, dict[str, Any]]:
+    def start_global_localization(self, from_auto: bool = False) -> tuple[int, dict[str, Any]]:
         with self._lock:
             if self.localizing:
                 return 200, {'ok': True, 'message': 'Already finding room...'}
@@ -1009,10 +1015,13 @@ class TrackMateApiNode(Node):
             self._localize_cancel.clear()
 
         self.get_logger().info('HTTP API: Running instant 360-deg LiDAR correlative scan-matching...')
-        threading.Thread(target=self._localize_worker, daemon=True).start()
+        threading.Thread(target=self._localize_worker, args=(from_auto,), daemon=True).start()
         return 202, {'ok': True, 'message': 'Finding my room via LiDAR...'}
 
-    def _fallback_amcl_global_localization(self, reason: str) -> None:
+    def _fallback_amcl_global_localization(self, reason: str, from_auto: bool = False) -> None:
+        if from_auto and self.last_pose_yaml and os.path.isfile(self.last_pose_yaml):
+            self.get_logger().info(f'{reason} — keeping saved pose from {self.last_pose_yaml}')
+            return
         self.get_logger().warn(f'{reason} — falling back to AMCL /reinitialize_global_localization')
         if self.global_loc_client.service_is_ready() or self.global_loc_client.wait_for_service(timeout_sec=1.0):
             try:
@@ -1023,14 +1032,16 @@ class TrackMateApiNode(Node):
             self.nav_state = 'low_confidence'
             self._state_changed_at = time.monotonic()
 
-    def _localize_worker(self) -> None:
+    def _localize_worker(self, from_auto: bool = False) -> None:
         try:
             t0 = time.monotonic()
             match = self._run_lidar_scan_match()
             if self._localize_cancel.is_set():
                 return
             if match is None:
-                self._fallback_amcl_global_localization('LiDAR scan-match had insufficient scan rays')
+                self._fallback_amcl_global_localization(
+                    'LiDAR scan-match had insufficient scan rays', from_auto=from_auto
+                )
                 return
 
             wx, wy, wyaw, score, margin = match
@@ -1040,7 +1051,8 @@ class TrackMateApiNode(Node):
             if low_score or ambiguous:
                 self._fallback_amcl_global_localization(
                     f'LiDAR scan-match below gate (score={score:.3f} < {self.min_scan_match_score:.2f} '
-                    f'or margin={margin:.3f} < {self.min_scan_match_margin:.2f})'
+                    f'or margin={margin:.3f} < {self.min_scan_match_margin:.2f})',
+                    from_auto=from_auto,
                 )
                 return
 
@@ -1067,6 +1079,35 @@ class TrackMateApiNode(Node):
         finally:
             with self._lock:
                 self.localizing = False
+
+    def set_pose_room(self, room_raw: str) -> tuple[int, dict[str, Any]]:
+        """Manually seed AMCL /initialpose to a named room (e.g. when tucked in a charging corner)."""
+        key = room_raw.strip().lower()
+        key = self.aliases.get(key, key)
+        if key not in self.rooms:
+            return 404, {'ok': False, 'error': f"Unknown room '{room_raw}'", 'rooms': sorted(self.rooms.keys())}
+
+        target = self.rooms[key]
+        wx = float(target['x'])
+        wy = float(target['y'])
+        wyaw = float(target.get('yaw', 0.0))
+        self._publish_initial_pose(wx, wy, wyaw)
+
+        with self._lock:
+            self.pose_x = wx
+            self.pose_y = wy
+            self.pose_yaw = wyaw
+            self.pose_uncertainty = 0.25
+            self.yaw_std = 0.2
+            self.pose_known = True
+            self.pose_updated_at = time.monotonic()
+            self.nav_state = 'localized'
+            self._state_changed_at = time.monotonic()
+
+        self._save_last_pose(force=True)
+        label = key.replace('_', ' ').title()
+        self.get_logger().info(f"HTTP API: Seeded AMCL pose to room '{key}' ({wx:.2f}, {wy:.2f})")
+        return 200, {'ok': True, 'room': key, 'message': f'Location set to {label}'}
 
     def set_explore(self, start: bool) -> tuple[int, dict[str, Any]]:
         client = self.explore_start_client if start else self.explore_stop_client
@@ -1168,6 +1209,10 @@ class TrackMateApiNode(Node):
                     self._send_json(code, payload)
                 elif path == '/api/localize':
                     code, payload = node.start_global_localization()
+                    self._send_json(code, payload)
+                elif path.startswith('/api/pose/'):
+                    room = urllib.parse.unquote(path[len('/api/pose/'):])
+                    code, payload = node.set_pose_room(room)
                     self._send_json(code, payload)
                 elif path == '/api/explore/start':
                     code, payload = node.set_explore(True)
