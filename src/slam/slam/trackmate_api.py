@@ -409,7 +409,8 @@ class TrackMateApiNode(Node):
             self._batt_history.clear()
             return
 
-        # Ignore the first 15s after motors stop so battery sag rebound doesn't false-trigger
+        # Ignore the first 15s after motors stop so immediate load-release bounce
+        # doesn't trip fast_jump; slow chemical rebound is gated to 90s below.
         if self._last_moving_at > 0.0 and (now - self._last_moving_at) < 15.0:
             self._batt_history.clear()
             return
@@ -426,14 +427,15 @@ class TrackMateApiNode(Node):
         recent_avg = sum(recent) / len(recent)
         span = self._batt_history[-1][0] - self._batt_history[0][0]
 
-        # 1. Fast plug-in jump: >= +100 mV compared to 15-35s ago
+        # 1. Fast plug-in jump: >= +120 mV compared to 15-35s ago
         mid_old = [v for t, v in self._batt_history if 15.0 <= (now - t) <= 35.0]
-        fast_jump = bool(mid_old) and (recent_avg - (sum(mid_old) / len(mid_old))) >= 100.0
+        fast_jump = bool(mid_old) and (recent_avg - (sum(mid_old) / len(mid_old))) >= 120.0
 
-        # 2. Sustained CC climb: >= +15 mV over >= 40s parked
+        # 2. Sustained CC climb: >= +40 mV over >= 60s, ONLY after 90s post-drive rebound settles
+        rebound_settled = (self._last_moving_at == 0.0) or ((now - self._last_moving_at) >= 90.0)
         oldest_window = [v for t, v in self._batt_history if (t - self._batt_history[0][0]) <= 10.0]
         oldest_avg = (sum(oldest_window) / len(oldest_window)) if oldest_window else recent_avg
-        cc_climb = span >= 40.0 and (recent_avg - oldest_avg) >= 15.0
+        cc_climb = rebound_settled and span >= 60.0 and (recent_avg - oldest_avg) >= 40.0
 
         # 3. CV / top-off rail: sustained >= 8340 mV under active Pi 5 + LiDAR load
         cv_rail = len(recent) >= 5 and recent_avg >= 8340.0
@@ -447,7 +449,9 @@ class TrackMateApiNode(Node):
             self._charging_peak_mv = max(self._charging_peak_mv, recent_avg)
             unplug_drop = recent_avg <= (self._charging_peak_mv - 70.0)
             discharging = span >= 50.0 and recent_avg < 8320.0 and (recent_avg - oldest_avg) <= -15.0
-            if unplug_drop or discharging:
+            # Below CV rail, a real plugged-in charger climbs steadily; flat/falling for 90s means unplugged
+            stalled_below_cv = span >= 90.0 and recent_avg < 8300.0 and (recent_avg - oldest_avg) <= 5.0
+            if unplug_drop or discharging or stalled_below_cv:
                 self.charging = False
                 self._charging_peak_mv = 0.0
                 self.get_logger().info(f'Charger disconnected (recent={recent_avg:.0f} mV)')
