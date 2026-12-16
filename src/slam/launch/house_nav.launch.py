@@ -22,6 +22,7 @@ def launch_setup(context):
     map_name = LaunchConfiguration('map_name', default='house').perform(context)
     start_room = LaunchConfiguration('start_room', default='auto').perform(context)
     auto_localize = LaunchConfiguration('auto_localize', default='true').perform(context)
+    charger_room = LaunchConfiguration('charger_room', default='study').perform(context)
     enable_api = LaunchConfiguration('enable_api', default='true').perform(context)
     api_port = int(LaunchConfiguration('api_port', default='8090').perform(context))
     api_token = LaunchConfiguration('api_token', default=os.environ.get('TRACKMATE_API_TOKEN', '')).perform(context)
@@ -244,6 +245,7 @@ def launch_setup(context):
                 'map_yaml': map_yaml,
                 'last_pose_yaml': last_pose_yaml,
                 'auto_localize': auto_localize.lower() == 'true',
+                'charger_room': charger_room,
             }],
         )
         group_actions.append(TimerAction(period=15.0, actions=[api_node]))
@@ -254,6 +256,7 @@ def launch_setup(context):
         DeclareLaunchArgument('map_name', default_value='house'),
         DeclareLaunchArgument('start_room', default_value='auto'),
         DeclareLaunchArgument('auto_localize', default_value='true'),
+        DeclareLaunchArgument('charger_room', default_value='study'),
         DeclareLaunchArgument('enable_api', default_value='true'),
         DeclareLaunchArgument('api_port', default_value='8090'),
         DeclareLaunchArgument('api_token', default_value=os.environ.get('TRACKMATE_API_TOKEN', '')),

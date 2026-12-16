@@ -62,6 +62,10 @@ DEFAULT_TOKEN_FILE = '/home/ubuntu/.trackmate_api_token'
 DEFAULT_PORT = 8090
 DEFAULT_MIN_SCAN_MATCH_SCORE = 0.60
 DEFAULT_MIN_SCAN_MATCH_MARGIN = 0.05
+DEFAULT_CHARGER_ROOM = 'study'
+DEFAULT_CHARGER_ROOM_RADIUS_M = 2.0
+DEFAULT_CHARGER_MIN_SCORE = 0.45
+DEFAULT_AUTO_LOCALIZE_BATT_WAIT_SEC = 8.0
 MAX_CONFIDENT_POSE_UNCERTAINTY = 0.75
 MAX_HTTP_BODY_BYTES = 65536
 
@@ -215,6 +219,10 @@ class TrackMateApiNode(Node):
         self.declare_parameter('auto_localize', False)
         self.declare_parameter('min_scan_match_score', DEFAULT_MIN_SCAN_MATCH_SCORE)
         self.declare_parameter('min_scan_match_margin', DEFAULT_MIN_SCAN_MATCH_MARGIN)
+        self.declare_parameter('charger_room', DEFAULT_CHARGER_ROOM)
+        self.declare_parameter('charger_room_radius_m', DEFAULT_CHARGER_ROOM_RADIUS_M)
+        self.declare_parameter('charger_min_scan_match_score', DEFAULT_CHARGER_MIN_SCORE)
+        self.declare_parameter('auto_localize_batt_wait_sec', DEFAULT_AUTO_LOCALIZE_BATT_WAIT_SEC)
         self.declare_parameter('api_token', os.environ.get('TRACKMATE_API_TOKEN', ''))
         self.declare_parameter('api_token_file', DEFAULT_TOKEN_FILE)
         self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
@@ -229,6 +237,10 @@ class TrackMateApiNode(Node):
         self.auto_localize = bool(self.get_parameter('auto_localize').value)
         self.min_scan_match_score = float(self.get_parameter('min_scan_match_score').value)
         self.min_scan_match_margin = float(self.get_parameter('min_scan_match_margin').value)
+        self.charger_room = str(self.get_parameter('charger_room').value).strip().lower()
+        self.charger_room_radius_m = float(self.get_parameter('charger_room_radius_m').value)
+        self.charger_min_scan_match_score = float(self.get_parameter('charger_min_scan_match_score').value)
+        self.auto_localize_batt_wait_sec = float(self.get_parameter('auto_localize_batt_wait_sec').value)
         self.api_token = str(self.get_parameter('api_token').value).strip()
         token_file = str(self.get_parameter('api_token_file').value).strip()
         if not self.api_token and token_file and os.path.isfile(token_file):
@@ -290,9 +302,11 @@ class TrackMateApiNode(Node):
         self._nav_seq: int = 0
         self._estop_cancel = threading.Event()
         self.exploring: bool = False
+        self._started_at: float = time.monotonic()
         self.localizing: bool = False
         self._localize_cancel = threading.Event()
         self._auto_localize_triggered: bool = False
+        self._pending_charger_localize: bool = False
 
         # ROS subscriptions
         self.create_subscription(UInt16, '/ros_robot_controller/battery', self._battery_cb, 10)
@@ -444,6 +458,7 @@ class TrackMateApiNode(Node):
             if fast_jump or cc_climb or cv_rail:
                 self.charging = True
                 self._charging_peak_mv = recent_avg
+                self._pending_charger_localize = True
                 self.get_logger().info(f'Charger detected (recent={recent_avg:.0f} mV, span={span:.0f}s)')
         else:
             self._charging_peak_mv = max(self._charging_peak_mv, recent_avg)
@@ -502,14 +517,61 @@ class TrackMateApiNode(Node):
         except Exception as exc:
             self.get_logger().warn(f'Could not persist last pose: {exc}')
 
+    def _resolve_charger_room(self) -> tuple[str, float, float] | None:
+        if not self.charger_room:
+            return None
+        key = self.aliases.get(self.charger_room, self.charger_room)
+        cfg = self.rooms.get(key)
+        if not cfg:
+            return None
+        return key, float(cfg['x']), float(cfg['y'])
+
     def _maintenance_tick(self) -> None:
         self._save_last_pose(force=False)
+        now = time.monotonic()
         if self.auto_localize and not self._auto_localize_triggered:
             with self._lock:
                 has_scan = self._latest_scan is not None
-            if has_scan and self._map_field is not None:
+                batt_ready = (
+                    self.charging
+                    or len(self._batt_history) >= 5
+                    or (now - self._started_at) >= self.auto_localize_batt_wait_sec
+                )
+            if has_scan and self._map_field is not None and batt_ready:
                 self._auto_localize_triggered = True
+                self._pending_charger_localize = False
                 self.get_logger().info('auto_localize enabled: running instant LiDAR scan-matching...')
+                self.start_global_localization(from_auto=True)
+                return
+
+        # If charging was detected later (e.g., 60s CC climb) while localized outside
+        # the configured dock room, re-run scan-matching with the charger-room prior.
+        dock = self._resolve_charger_room()
+        if dock is not None and self._map_field is not None:
+            should_reanchor = False
+            cur_room: str | None = None
+            with self._lock:
+                if (
+                    self._pending_charger_localize
+                    and self.charging
+                    and self._latest_scan is not None
+                    and not self.localizing
+                    and not self.exploring
+                    and self.nav_state not in ('navigating', 'recovering')
+                ):
+                    self._pending_charger_localize = False
+                    pose_confident = self.pose_known and (
+                        self.pose_uncertainty is None
+                        or self.pose_uncertainty <= MAX_CONFIDENT_POSE_UNCERTAINTY
+                    )
+                    cur_room, _ = self._nearest_room(self.pose_x, self.pose_y) if pose_confident else (None, None)
+                    if cur_room != dock[0]:
+                        should_reanchor = True
+            if should_reanchor:
+                self.get_logger().info(
+                    f"Charger detected while localized in '{cur_room or 'unknown'}' "
+                    f"(expected dock '{dock[0]}') — running charger-room prior scan-match..."
+                )
                 self.start_global_localization(from_auto=True)
 
     def _cmd_vel_cb(self, msg: Twist) -> None:
@@ -1051,26 +1113,60 @@ class TrackMateApiNode(Node):
     def _localize_worker(self, from_auto: bool = False) -> None:
         try:
             t0 = time.monotonic()
-            match = self._run_lidar_scan_match()
-            if self._localize_cancel.is_set():
-                return
-            if match is None:
-                self._fallback_amcl_global_localization(
-                    'LiDAR scan-match had insufficient scan rays', from_auto=from_auto
+            used_charger_prior: str | None = None
+            match = None
+
+            with self._lock:
+                now = time.monotonic()
+                batt_fresh = (
+                    self.battery_mv is not None
+                    and self.battery_updated_at > 0.0
+                    and (now - self.battery_updated_at) <= self.battery_stale_sec
                 )
-                return
+                charging_now = bool(self.charging and batt_fresh)
+
+            dock = self._resolve_charger_room() if charging_now else None
+            if dock is not None:
+                dock_room, dock_x, dock_y = dock
+                local_match = self._run_lidar_scan_match(
+                    center=(dock_x, dock_y),
+                    radius_m=self.charger_room_radius_m,
+                )
+                if self._localize_cancel.is_set():
+                    return
+                if local_match is not None and local_match[3] >= self.charger_min_scan_match_score:
+                    match = local_match
+                    used_charger_prior = dock_room
+                else:
+                    lscore = local_match[3] if local_match is not None else -1.0
+                    self.get_logger().warn(
+                        f"Charger-room prior ('{dock_room}') scan-match below gate "
+                        f'(score={lscore:.3f} < {self.charger_min_scan_match_score:.2f}) — '
+                        'falling back to full-house scan-match'
+                    )
+
+            if match is None:
+                match = self._run_lidar_scan_match()
+                if self._localize_cancel.is_set():
+                    return
+                if match is None:
+                    self._fallback_amcl_global_localization(
+                        'LiDAR scan-match had insufficient scan rays', from_auto=from_auto
+                    )
+                    return
 
             wx, wy, wyaw, score, margin = match
             elapsed = time.monotonic() - t0
-            low_score = score < self.min_scan_match_score
-            ambiguous = margin < self.min_scan_match_margin
-            if low_score or ambiguous:
-                self._fallback_amcl_global_localization(
-                    f'LiDAR scan-match below gate (score={score:.3f} < {self.min_scan_match_score:.2f} '
-                    f'or margin={margin:.3f} < {self.min_scan_match_margin:.2f})',
-                    from_auto=from_auto,
-                )
-                return
+            if used_charger_prior is None:
+                low_score = score < self.min_scan_match_score
+                ambiguous = margin < self.min_scan_match_margin
+                if low_score or ambiguous:
+                    self._fallback_amcl_global_localization(
+                        f'LiDAR scan-match below gate (score={score:.3f} < {self.min_scan_match_score:.2f} '
+                        f'or margin={margin:.3f} < {self.min_scan_match_margin:.2f})',
+                        from_auto=from_auto,
+                    )
+                    return
 
             self._publish_initial_pose(wx, wy, wyaw)
 
@@ -1087,8 +1183,9 @@ class TrackMateApiNode(Node):
                 self._state_changed_at = time.monotonic()
 
             self._save_last_pose(force=True)
+            prior_note = f" via charger-room prior ('{used_charger_prior}')" if used_charger_prior else ''
             self.get_logger().info(
-                f'LiDAR scan-match locked in {elapsed:.2f}s! '
+                f'LiDAR scan-match locked{prior_note} in {elapsed:.2f}s! '
                 f'room={room_id} pose=({wx:.2f}, {wy:.2f}, yaw={math.degrees(wyaw):.0f}deg) '
                 f'score={score:.3f} margin={margin:.3f}'
             )
