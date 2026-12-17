@@ -55,6 +55,11 @@ except ImportError:  # pragma: no cover
     tf2_ros = None
 
 
+try:
+    from slam.system_metrics import read_system_metrics
+except ImportError:  # pragma: no cover
+    from system_metrics import read_system_metrics  # type: ignore
+
 DEFAULT_ROOMS_YAML = '/home/ubuntu/ros2_ws/src/slam/maps/house_rooms.yaml'
 DEFAULT_MAP_YAML = '/home/ubuntu/ros2_ws/src/slam/maps/house.yaml'
 DEFAULT_LAST_POSE_YAML = '/home/ubuntu/.trackmate_last_pose.yaml'
@@ -757,6 +762,7 @@ class TrackMateApiNode(Node):
                 'mood': mood,
                 'status_text': status_text,
                 'map_meta': self.map_meta,
+                'system': read_system_metrics(),
                 'timestamp': time.time(),
             }
 
@@ -1290,7 +1296,9 @@ class TrackMateApiNode(Node):
             def do_GET(self) -> None:
                 path = urllib.parse.urlparse(self.path).path.rstrip('/')
                 if path == '/api/health':
-                    self._send_json(200, {'status': 'ok', 'app': 'trackmate_api'})
+                    health = {'status': 'ok', 'app': 'trackmate_api'}
+                    health.update(read_system_metrics())
+                    self._send_json(200, health)
                 elif path == '/api/status':
                     self._send_json(200, node.get_status_payload())
                 elif path == '/api/rooms':
