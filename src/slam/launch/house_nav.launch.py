@@ -30,6 +30,9 @@ def launch_setup(context):
     enable_camera_stream = LaunchConfiguration('enable_camera_stream', default='true').perform(context)
     camera_stream_port = int(LaunchConfiguration('camera_stream_port', default='8080').perform(context))
     camera_rgb_only = LaunchConfiguration('camera_rgb_only', default='true').perform(context)
+    enable_rosbridge = LaunchConfiguration('enable_rosbridge', default='true').perform(context)
+    rosbridge_port = int(LaunchConfiguration('rosbridge_port', default='9090').perform(context))
+    rosbridge_address = LaunchConfiguration('rosbridge_address', default='').perform(context)
     use_joy = LaunchConfiguration('use_joy', default='false').perform(context)
     sim = LaunchConfiguration('sim', default='false').perform(context)
     master_name = LaunchConfiguration('master_name', default=os.environ.get('MASTER', '/')).perform(context)
@@ -246,6 +249,43 @@ def launch_setup(context):
         )
         group_actions.append(TimerAction(period=8.0, actions=[video_server_node]))
 
+    if enable_rosbridge.lower() == 'true':
+        # Stage 2 read-only telemetry allowlist: battery, LiDAR, odometry, pose, IMU, map, TF.
+        # Motor/velocity topics (/cmd_vel, /controller/cmd_vel, /ros_robot_controller/set_motor)
+        # and robot control services stay blocked on unauthenticated rosbridge until clamped cmd_vel.
+        rosbridge_topics_glob = (
+            "['/ros_robot_controller/battery', '/scan_raw', '/odom', '/odom_raw', "
+            "'/amcl_pose', '/imu', '/map', '/tf', '/tf_static']"
+        )
+        rosbridge_services_glob = "['/rosapi/*']"
+        rosbridge_params_glob = "['/__none__']"
+
+        rosbridge_node = Node(
+            package='rosbridge_server',
+            executable='rosbridge_websocket',
+            name='rosbridge_websocket',
+            output='screen',
+            parameters=[{
+                'port': rosbridge_port,
+                'address': rosbridge_address,
+                'topics_glob': rosbridge_topics_glob,
+                'services_glob': rosbridge_services_glob,
+                'params_glob': rosbridge_params_glob,
+            }],
+        )
+        rosapi_node = Node(
+            package='rosapi',
+            executable='rosapi_node',
+            name='rosapi',
+            output='screen',
+            parameters=[{
+                'topics_glob': rosbridge_topics_glob,
+                'services_glob': rosbridge_services_glob,
+                'params_glob': rosbridge_params_glob,
+            }],
+        )
+        group_actions.append(TimerAction(period=10.0, actions=[rosbridge_node, rosapi_node]))
+
     if enable_api.lower() == 'true':
         api_node = Node(
             package='slam',
@@ -278,6 +318,9 @@ def launch_setup(context):
         DeclareLaunchArgument('enable_camera_stream', default_value='true'),
         DeclareLaunchArgument('camera_stream_port', default_value='8080'),
         DeclareLaunchArgument('camera_rgb_only', default_value='true'),
+        DeclareLaunchArgument('enable_rosbridge', default_value='true'),
+        DeclareLaunchArgument('rosbridge_port', default_value='9090'),
+        DeclareLaunchArgument('rosbridge_address', default_value=''),
         DeclareLaunchArgument('use_joy', default_value='false'),
         DeclareLaunchArgument('sim', default_value='false'),
         DeclareLaunchArgument('master_name', default_value=master_name),
