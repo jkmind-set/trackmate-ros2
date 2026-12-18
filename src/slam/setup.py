@@ -31,6 +31,7 @@ setup(
             'frontier_explorer = slam.frontier_explorer:main',
             'go_to_room = slam.go_to_room:main',
             'trackmate_api = slam.trackmate_api:main',
+            'cmd_vel_watchdog = slam.cmd_vel_watchdog:main',
         ],
     },
 )

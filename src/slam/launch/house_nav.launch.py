@@ -23,6 +23,7 @@ def launch_setup(context):
     start_room = LaunchConfiguration('start_room', default='auto').perform(context)
     auto_localize = LaunchConfiguration('auto_localize', default='true').perform(context)
     charger_room = LaunchConfiguration('charger_room', default='study').perform(context)
+    cmd_vel_timeout = float(LaunchConfiguration('cmd_vel_timeout', default='0.5').perform(context))
     enable_api = LaunchConfiguration('enable_api', default='true').perform(context)
     api_port = int(LaunchConfiguration('api_port', default='8090').perform(context))
     api_token = LaunchConfiguration('api_token', default=os.environ.get('TRACKMATE_API_TOKEN', '')).perform(context)
@@ -209,10 +210,23 @@ def launch_setup(context):
         ],
     )
 
+    watchdog_node = Node(
+        package='slam',
+        executable='cmd_vel_watchdog',
+        name='cmd_vel_watchdog',
+        output='screen',
+        parameters=[{
+            'timeout_sec': cmd_vel_timeout,
+            'check_hz': 20.0,
+            'zero_burst_count': 2,
+        }],
+    )
+
     group_actions = [
         SetEnvironmentVariable('RCUTILS_LOGGING_BUFFERED_STREAM', '1'),
         PushRosNamespace(robot_name),
         base_launch,
+        TimerAction(period=4.0, actions=[watchdog_node]),
         TimerAction(period=6.0, actions=[nav2_container]),
         TimerAction(period=9.0, actions=[localization_nodes]),
         TimerAction(period=13.0, actions=[navigation_nodes]),
@@ -257,6 +271,7 @@ def launch_setup(context):
         DeclareLaunchArgument('start_room', default_value='auto'),
         DeclareLaunchArgument('auto_localize', default_value='true'),
         DeclareLaunchArgument('charger_room', default_value='study'),
+        DeclareLaunchArgument('cmd_vel_timeout', default_value='0.5'),
         DeclareLaunchArgument('enable_api', default_value='true'),
         DeclareLaunchArgument('api_port', default_value='8090'),
         DeclareLaunchArgument('api_token', default_value=os.environ.get('TRACKMATE_API_TOKEN', '')),
