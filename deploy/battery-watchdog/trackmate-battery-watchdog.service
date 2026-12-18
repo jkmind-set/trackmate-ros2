@@ -1,0 +1,23 @@
+[Unit]
+Description=TrackMate Pi-Side Low-Battery Auto-Shutdown Watchdog
+After=network-online.target trackmate-house-nav.service
+Wants=trackmate-house-nav.service
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+WorkingDirectory=/home/pi/trackmate-watchdog
+ExecStart=/usr/bin/python3 /home/pi/trackmate-watchdog/trackmate_battery_watchdog.py
+Restart=on-failure
+RestartSec=10
+Environment=TRACKMATE_BRIDGE_URL=http://127.0.0.1:8090
+Environment=TRACKMATE_BRIDGE_TOKEN_FILE=/etc/trackmate/bridge_token
+Environment=TRACKMATE_WATCHDOG_WARN_PCT=20
+Environment=TRACKMATE_WATCHDOG_SHUTDOWN_PCT=15
+Environment=TRACKMATE_WATCHDOG_SUSTAIN_SEC=60
+Environment=TRACKMATE_WATCHDOG_BOOT_GRACE_SEC=120
+Environment=TRACKMATE_WATCHDOG_POLL_SEC=10
+
+[Install]
+WantedBy=multi-user.target

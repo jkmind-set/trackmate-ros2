@@ -1,0 +1,5 @@
+# Scoped passwordless shutdown rule for TrackMate's host battery watchdog (and future power daemon).
+# Install with:
+#   sudo install -m 0440 sudoers.trackmate-poweroff /etc/sudoers.d/trackmate-poweroff
+#   sudo visudo -cf /etc/sudoers.d/trackmate-poweroff
+pi ALL=(root) NOPASSWD: /usr/sbin/shutdown -h now
