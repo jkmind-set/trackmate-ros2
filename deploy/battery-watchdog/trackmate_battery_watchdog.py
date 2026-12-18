@@ -39,6 +39,10 @@ DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8090'
 DEFAULT_BRIDGE_TOKEN_FILE = '/etc/trackmate/bridge_token'
 DEFAULT_CONTAINER = 'MentorPi'
 DEFAULT_SHUTDOWN_CMD = ('sudo', '-n', '/usr/sbin/shutdown', '-h', 'now')
+DEFAULT_ALSA_DEVICE = 'plughw:2,0'
+DEFAULT_TTS_VOICE = 'en-gb'
+DEFAULT_TTS_SPEED = 150
+MAX_SPEAK_RETRIES = 6
 
 # Self-safe ROS 2 teardown inside the MentorPi container (avoids Hiwonder's
 # factory self-killing `.stop_ros.sh` one-liner).
@@ -83,12 +87,17 @@ class WatchdogConfig:
     container_name: str = DEFAULT_CONTAINER
     poll_interval_sec: float = 10.0
     warn_pct: int = 20
+    warn2_pct: int = 17
     warn_reset_pct: int = 25
     shutdown_pct: int = 15
     sustain_sec: float = 60.0
     boot_grace_sec: float = 120.0
     standstill_timeout_sec: float = 10.0
     http_timeout_sec: float = 3.0
+    speak_enabled: bool = True
+    alsa_device: str = DEFAULT_ALSA_DEVICE
+    tts_voice: str = DEFAULT_TTS_VOICE
+    tts_speed: int = DEFAULT_TTS_SPEED
     dry_run: bool = False
     shutdown_cmd: tuple[str, ...] = DEFAULT_SHUTDOWN_CMD
 
@@ -102,18 +111,29 @@ class WatchdogConfig:
             raw = os.environ.get(name, '').strip()
             return int(raw) if raw else default
 
+        def _env_bool(name: str, default: bool) -> bool:
+            raw = os.environ.get(name, '').strip().lower()
+            if not raw:
+                return default
+            return raw in ('1', 'true', 'yes', 'on')
+
         return cls(
             bridge_url=os.environ.get('TRACKMATE_BRIDGE_URL', DEFAULT_BRIDGE_URL).strip().rstrip('/'),
             bridge_token_file=os.environ.get('TRACKMATE_BRIDGE_TOKEN_FILE', DEFAULT_BRIDGE_TOKEN_FILE).strip(),
             container_name=os.environ.get('TRACKMATE_CONTAINER', DEFAULT_CONTAINER).strip(),
             poll_interval_sec=max(1.0, _env_float('TRACKMATE_WATCHDOG_POLL_SEC', 10.0)),
             warn_pct=_env_int('TRACKMATE_WATCHDOG_WARN_PCT', 20),
+            warn2_pct=_env_int('TRACKMATE_WATCHDOG_WARN2_PCT', 17),
             warn_reset_pct=_env_int('TRACKMATE_WATCHDOG_WARN_RESET_PCT', 25),
             shutdown_pct=_env_int('TRACKMATE_WATCHDOG_SHUTDOWN_PCT', 15),
             sustain_sec=max(5.0, _env_float('TRACKMATE_WATCHDOG_SUSTAIN_SEC', 60.0)),
             boot_grace_sec=max(0.0, _env_float('TRACKMATE_WATCHDOG_BOOT_GRACE_SEC', 120.0)),
             standstill_timeout_sec=max(1.0, _env_float('TRACKMATE_WATCHDOG_STANDSTILL_SEC', 10.0)),
-            dry_run=dry_run or os.environ.get('TRACKMATE_WATCHDOG_DRY_RUN', '').strip().lower() in ('1', 'true', 'yes'),
+            speak_enabled=_env_bool('TRACKMATE_WATCHDOG_SPEAK_ENABLED', True),
+            alsa_device=os.environ.get('TRACKMATE_WATCHDOG_ALSA_DEVICE', DEFAULT_ALSA_DEVICE).strip() or DEFAULT_ALSA_DEVICE,
+            tts_voice=os.environ.get('TRACKMATE_WATCHDOG_TTS_VOICE', DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE,
+            tts_speed=max(90, min(260, _env_int('TRACKMATE_WATCHDOG_TTS_SPEED', DEFAULT_TTS_SPEED))),
+            dry_run=dry_run or _env_bool('TRACKMATE_WATCHDOG_DRY_RUN', False),
         )
 
 
@@ -158,16 +178,76 @@ class BatteryWatchdog:
         fetch_status: Callable[[], dict[str, Any] | None] | None = None,
         post_stop: Callable[[], bool] | None = None,
         run_cmd: Callable[[tuple[str, ...], float], tuple[int, str]] | None = None,
+        speak_fn: Callable[[str], bool] | None = None,
     ) -> None:
         self.cfg = cfg
         self._clock = clock
         self._started_at = clock()
         self._low_since: float | None = None
         self._warned: bool = False
+        self._warned_spoken: bool = False
+        self._warned_retries: int = 0
+        self._warn2_logged: bool = False
+        self._warn2_spoken: bool = False
+        self._warn2_retries: int = 0
         self._shutdown_triggered: bool = False
         self._fetch_status = fetch_status or self._default_fetch_status
         self._post_stop = post_stop or self._default_post_stop
         self._run_cmd = run_cmd or self._default_run_cmd
+        self._speak_fn = speak_fn or self._default_speak
+
+    def _default_speak(self, text: str) -> bool:
+        """Synthesize offline speech via espeak-ng and play on TrackMate's speaker via aplay."""
+        if not self.cfg.speak_enabled:
+            return True
+        if self.cfg.dry_run:
+            log.info('[DRY-RUN] Would speak: %s', text)
+            return True
+        try:
+            tts = subprocess.run(
+                [
+                    'espeak-ng',
+                    '-v',
+                    self.cfg.tts_voice,
+                    '-s',
+                    str(self.cfg.tts_speed),
+                    '--stdout',
+                    text,
+                ],
+                capture_output=True,
+                timeout=8.0,
+                check=False,
+            )
+            if tts.returncode != 0 or not tts.stdout:
+                log.warning('espeak-ng failed (rc=%d)', tts.returncode)
+                return False
+            play = subprocess.run(
+                ['aplay', '-q', '-D', self.cfg.alsa_device],
+                input=tts.stdout,
+                capture_output=True,
+                timeout=10.0,
+                check=False,
+            )
+            if play.returncode != 0:
+                err = (play.stderr or b'').decode('utf-8', 'ignore').strip()
+                log.warning('aplay busy/failed on %s (rc=%d%s)', self.cfg.alsa_device, play.returncode, f': {err}' if err else '')
+                return False
+            log.info('Spoke low-battery alert: "%s"', text)
+            return True
+        except FileNotFoundError as exc:
+            log.warning('Offline TTS/audio binary unavailable: %s', exc)
+            return False
+        except Exception as exc:
+            log.warning('Spoken alert failed: %s', exc)
+            return False
+
+    def _reset_warnings(self) -> None:
+        self._warned = False
+        self._warned_spoken = False
+        self._warned_retries = 0
+        self._warn2_logged = False
+        self._warn2_spoken = False
+        self._warn2_retries = 0
 
     @property
     def low_since(self) -> float | None:
@@ -232,24 +312,46 @@ class BatteryWatchdog:
 
         pct_int = int(pct)
         if charging:
-            if self._low_since is not None or self._warned:
+            if self._low_since is not None or self._warned or self._warn2_logged:
                 log.info('Charger connected (%d%%, %smV) — resetting low-battery watchdog', pct_int, mv)
             self._low_since = None
-            self._warned = False
+            self._reset_warnings()
             return 'skip_charging'
 
         if pct_int >= self.cfg.warn_reset_pct:
-            self._warned = False
+            self._reset_warnings()
 
-        if pct_int <= self.cfg.warn_pct and not self._warned:
-            self._warned = True
-            log.warning(
-                'LOW BATTERY WARNING: %d%% (%s mV, unplugged). Auto-shutdown armed at <= %d%% sustained for %.0fs.',
-                pct_int,
-                mv,
-                self.cfg.shutdown_pct,
-                self.cfg.sustain_sec,
-            )
+        if pct_int <= self.cfg.warn_pct:
+            if not self._warned:
+                self._warned = True
+                log.warning(
+                    'LOW BATTERY WARNING: %d%% (%s mV, unplugged). Auto-shutdown armed at <= %d%% sustained for %.0fs.',
+                    pct_int,
+                    mv,
+                    self.cfg.shutdown_pct,
+                    self.cfg.sustain_sec,
+                )
+            if not self._warned_spoken and self._warned_retries < MAX_SPEAK_RETRIES and pct_int > self.cfg.warn2_pct:
+                if self._speak_fn(f'Battery low at {pct_int} percent. Please plug me in.'):
+                    self._warned_spoken = True
+                else:
+                    self._warned_retries += 1
+
+        if pct_int <= self.cfg.warn2_pct:
+            if not self._warn2_logged:
+                self._warn2_logged = True
+                log.warning(
+                    'LOW BATTERY REPEAT WARNING: %d%% (%s mV, unplugged). Plug in soon before <= %d%% auto-shutdown.',
+                    pct_int,
+                    mv,
+                    self.cfg.shutdown_pct,
+                )
+            if not self._warn2_spoken and self._warn2_retries < MAX_SPEAK_RETRIES:
+                if self._speak_fn(f'Battery very low at {pct_int} percent. Please plug me in soon.'):
+                    self._warn2_spoken = True
+                    self._warned_spoken = True
+                else:
+                    self._warn2_retries += 1
 
         if pct_int > self.cfg.shutdown_pct:
             if self._low_since is not None:
@@ -307,8 +409,12 @@ class BatteryWatchdog:
         return 'shutdown'
 
     def execute_graceful_shutdown(self, last_status: dict[str, Any] | None = None) -> list[str]:
-        """Stop motors if moving, cleanly stop ROS 2 in MentorPi, then halt the Pi."""
+        """Announce shutdown, stop motors if moving, cleanly stop ROS 2 in MentorPi, then halt the Pi."""
         actions: list[str] = []
+
+        if self.cfg.speak_enabled:
+            spoke = self._speak_fn('Battery critical. Shutting down safely now.')
+            actions.append(f'speak_shutdown:{spoke}')
 
         # 1. Never tear down while driving: send /api/stop and wait for standstill
         moving = bool((last_status or {}).get('moving', False))
@@ -384,13 +490,16 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _handle_sig)
 
     log.info(
-        'TrackMate battery watchdog started (url=%s, warn<=%d%%, shutdown<=%d%% for %.0fs, boot_grace=%.0fs, poll=%.0fs, dry_run=%s)',
+        'TrackMate battery watchdog started (url=%s, warn<=%d%%/%d%%, shutdown<=%d%% for %.0fs, boot_grace=%.0fs, poll=%.0fs, speak=%s[%s], dry_run=%s)',
         cfg.bridge_url,
         cfg.warn_pct,
+        cfg.warn2_pct,
         cfg.shutdown_pct,
         cfg.sustain_sec,
         cfg.boot_grace_sec,
         cfg.poll_interval_sec,
+        cfg.speak_enabled,
+        cfg.alsa_device,
         cfg.dry_run,
     )
 

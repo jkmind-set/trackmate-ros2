@@ -22,10 +22,12 @@ class FakeClock:
 
 
 class BatteryWatchdogTests(unittest.TestCase):
-    def _make_wd(self, clock: FakeClock, **overrides):
+    def _make_wd(self, clock: FakeClock, speak_results: list[bool] | None = None, **overrides):
         cmds: list[tuple[str, ...]] = []
         stops: list[bool] = []
         statuses: list[dict | None] = []
+        spoken: list[str] = []
+        res_queue = list(speak_results) if speak_results is not None else []
 
         def fetch():
             return statuses.pop(0) if statuses else {'moving': False, 'nav_state': 'idle'}
@@ -38,8 +40,13 @@ class BatteryWatchdogTests(unittest.TestCase):
             cmds.append(cmd)
             return 0, ''
 
+        def speak(text: str) -> bool:
+            spoken.append(text)
+            return res_queue.pop(0) if res_queue else True
+
         cfg = WatchdogConfig(
             warn_pct=20,
+            warn2_pct=17,
             warn_reset_pct=25,
             shutdown_pct=15,
             sustain_sec=60.0,
@@ -53,12 +60,13 @@ class BatteryWatchdogTests(unittest.TestCase):
             fetch_status=fetch,
             post_stop=post_stop,
             run_cmd=run_cmd,
+            speak_fn=speak,
         )
-        return wd, cmds, stops, statuses
+        return wd, cmds, stops, statuses, spoken
 
     def test_boot_grace_prevents_immediate_shutdown(self):
         clock = FakeClock()
-        wd, _, _, _ = self._make_wd(clock)
+        wd, _, _, _, _ = self._make_wd(clock)
 
         # Even at 10% unplugged during the first 120s, must hold off
         for _ in range(10):
@@ -69,15 +77,32 @@ class BatteryWatchdogTests(unittest.TestCase):
 
     def test_sustained_15_pct_triggers_shutdown_after_60s(self):
         clock = FakeClock()
-        wd, cmds, stops, _ = self._make_wd(clock)
+        wd, cmds, stops, _, spoken = self._make_wd(clock)
         clock.advance(125.0)  # past boot grace
 
-        # 20% -> warn only, no countdown
+        # 20% -> warn only, speaks once, no countdown
         self.assertEqual(
             wd.evaluate({'battery_pct': 20, 'battery_mv': 7200, 'charging': False, 'battery_stale': False}),
             'warn',
         )
         self.assertIsNone(wd.low_since)
+        self.assertEqual(len(spoken), 1)
+        self.assertIn('20 percent', spoken[0])
+
+        # Second poll at 19% does NOT spam speech
+        self.assertEqual(
+            wd.evaluate({'battery_pct': 19, 'battery_mv': 7185, 'charging': False, 'battery_stale': False}),
+            'warn',
+        )
+        self.assertEqual(len(spoken), 1)
+
+        # 17% -> repeats spoken warning once
+        self.assertEqual(
+            wd.evaluate({'battery_pct': 17, 'battery_mv': 7155, 'charging': False, 'battery_stale': False}),
+            'warn',
+        )
+        self.assertEqual(len(spoken), 2)
+        self.assertIn('17 percent', spoken[1])
 
         # 15% -> starts 60s countdown
         self.assertEqual(
@@ -107,11 +132,33 @@ class BatteryWatchdogTests(unittest.TestCase):
         self.assertEqual(len(cmds), 2)
         self.assertEqual(cmds[0][:4], ('docker', 'exec', '-u', 'ubuntu'))
         self.assertEqual(cmds[1], ('sudo', '-n', '/usr/sbin/shutdown', '-h', 'now'))
+        self.assertIn('speak_shutdown:True', actions)
         self.assertIn('shutdown:rc=0', actions)
+        self.assertIn('Shutting down safely now', spoken[-1])
+
+    def test_spoken_warning_retries_when_speaker_busy_and_resets_on_charge(self):
+        clock = FakeClock()
+        # First speak fails (speaker busy during voice session), second succeeds
+        wd, _, _, _, spoken = self._make_wd(clock, speak_results=[False, True, True])
+        clock.advance(130.0)
+
+        wd.evaluate({'battery_pct': 20, 'battery_mv': 7200, 'charging': False, 'battery_stale': False})
+        self.assertEqual(len(spoken), 1)
+        # Retries on next poll since speaker was busy!
+        wd.evaluate({'battery_pct': 19, 'battery_mv': 7185, 'charging': False, 'battery_stale': False})
+        self.assertEqual(len(spoken), 2)
+        # Succeeds on poll 2 -> poll 3 stays quiet!
+        wd.evaluate({'battery_pct': 19, 'battery_mv': 7185, 'charging': False, 'battery_stale': False})
+        self.assertEqual(len(spoken), 2)
+
+        # Plugging in resets warning state so next discharge warns again
+        wd.evaluate({'battery_pct': 22, 'battery_mv': 7230, 'charging': True, 'battery_stale': False})
+        wd.evaluate({'battery_pct': 20, 'battery_mv': 7200, 'charging': False, 'battery_stale': False})
+        self.assertEqual(len(spoken), 3)
 
     def test_transient_sag_charging_or_stale_resets_countdown(self):
         clock = FakeClock()
-        wd, _, _, _ = self._make_wd(clock)
+        wd, _, _, _, _ = self._make_wd(clock)
         clock.advance(130.0)
 
         # Start countdown at 14%
@@ -153,7 +200,7 @@ class BatteryWatchdogTests(unittest.TestCase):
 
     def test_moving_robot_sends_stop_before_teardown(self):
         clock = FakeClock()
-        wd, cmds, stops, statuses = self._make_wd(clock)
+        wd, cmds, stops, statuses, _ = self._make_wd(clock)
         statuses.append({'moving': False, 'nav_state': 'idle'})
 
         actions = wd.execute_graceful_shutdown(last_status={'moving': True, 'nav_state': 'navigating'})
@@ -164,10 +211,10 @@ class BatteryWatchdogTests(unittest.TestCase):
 
     def test_dry_run_never_executes_ros_stop_or_shutdown(self):
         clock = FakeClock()
-        wd, cmds, _, _ = self._make_wd(clock, dry_run=True)
+        wd, cmds, _, _, _ = self._make_wd(clock, dry_run=True)
         actions = wd.execute_graceful_shutdown(last_status={'moving': False, 'nav_state': 'idle'})
         self.assertEqual(cmds, [])
-        self.assertEqual(actions, ['dry_run_ros_stop', 'dry_run_shutdown'])
+        self.assertEqual(actions, ['speak_shutdown:True', 'dry_run_ros_stop', 'dry_run_shutdown'])
 
 
 if __name__ == '__main__':
