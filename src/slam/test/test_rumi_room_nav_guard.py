@@ -610,6 +610,10 @@ class RumiLookAroundTests(unittest.TestCase):
         act0 = guard.on_result(dec.seq, 'succeeded', safe)
         self.assertTrue(act0.publish_zero)
         st = guard.build_status_payload(safe)
+        self.assertTrue(st['lookaround_active'])
+        self.assertEqual(st['lookaround_heading_deg'], 0.0)
+        self.assertTrue(st['snapshot_ready'])
+        self.assertIsNotNone(st['snapshot_ready_at'])
         la = st['lookaround']
         self.assertTrue(la['enabled'])
         self.assertTrue(la['active'])
@@ -618,13 +622,15 @@ class RumiLookAroundTests(unittest.TestCase):
         self.assertEqual(la['heading_deg'], 0.0)
         self.assertEqual(la['tilt_deg'], 0.0)
         self.assertTrue(la['snapshot_ready'])
+        self.assertIsNotNone(la['snapshot_ready_at'])
         self.assertEqual(la['snapshot_seq'], 1)
         self.assertEqual(la['camera_url_path'], CAMERA_SNAPSHOT_PATH)
 
-        # Simulate closed-loop 90-deg turns across ±pi boundary for steps 2, 3, 4
+        # Simulate closed-loop 90-deg turns across ±pi boundary for steps 2, 3, 4 + return to arrival yaw
         yaw = 2.5  # rad (will wrap across +pi -> -pi during turns!)
         seen_headings = [0.0]
         seen_seqs = [1]
+        saw_return_yaw = False
         turn_pulses = 0
         dispatched_next = None
 
@@ -634,6 +640,8 @@ class RumiLookAroundTests(unittest.TestCase):
             if act.action == 'lookaround_turn':
                 self.assertAlmostEqual(act.angular_z, 0.38, places=6)
                 turn_pulses += 1
+                if act.reason == 'patrol_lookaround_returning_yaw':
+                    saw_return_yaw = True
                 # Advance simulated yaw and wrap into [-pi, pi]
                 yaw = math.atan2(math.sin(yaw + act.angular_z * 0.2), math.cos(yaw + act.angular_z * 0.2))
             elif act.action == 'dispatch':
@@ -646,8 +654,10 @@ class RumiLookAroundTests(unittest.TestCase):
 
         self.assertEqual(seen_headings, [0.0, 90.0, 180.0, 270.0])
         self.assertEqual(seen_seqs, [1, 2, 3, 4])
-        self.assertGreater(turn_pulses, 30)
+        self.assertTrue(saw_return_yaw)
+        self.assertGreater(turn_pulses, 40)
         self.assertEqual(dispatched_next, 'study')
+        self.assertFalse(guard.build_status_payload(safe)['lookaround_active'])
         self.assertFalse(guard.build_status_payload(safe)['lookaround']['active'])
 
     def test_lookaround_hard_time_cap_prevents_endless_spin_on_stalled_odom(self):
@@ -774,6 +784,41 @@ class RumiLookAroundTests(unittest.TestCase):
         self.assertFalse(guard.patrol_active)
         self.assertEqual(guard.reason, 'patrol_complete')
         self.assertEqual(tilt.current_tilt_deg(), 0.0)
+
+    def test_amcl_pose_degradation_aborts_lookaround_and_never_drives_on_bad_pose(self):
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            lookaround_enabled=True,
+            lookaround_steps=4,
+            lookaround_settle_sec=2.0,
+            lookaround_max_uncertainty_m=0.75,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        safe = _safe_snapshot(pct=75, current_room='kitchen')
+        dec = guard.request_patrol('kitchen,study', safe)
+        guard.on_result(dec.seq, 'succeeded', safe)
+
+        # After step 1 settles, AMCL uncertainty degrades to 0.92 m (> 0.75 m threshold)
+        degraded = SafetySnapshot(
+            status_known=True,
+            charging=False,
+            battery_mv=7950,
+            battery_pct=75,
+            battery_stale=False,
+            current_room='kitchen',
+            pose_uncertainty=0.92,
+            pose_known=True,
+        )
+        self.clock.advance(2.0)
+        act = guard.tick(degraded, current_yaw_rad=0.0)
+        self.assertEqual(act.action, 'cancel_and_stop')
+        self.assertTrue(act.publish_zero)
+        self.assertEqual(act.reason, 'lookaround_pose_degraded')
+        self.assertFalse(guard.patrol_active)
+        self.assertEqual(guard.state, 'failed')
+        self.assertFalse(guard.build_status_payload(degraded)['lookaround_active'])
 
 
 if __name__ == '__main__':

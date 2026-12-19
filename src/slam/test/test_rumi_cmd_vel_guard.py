@@ -240,6 +240,7 @@ class HouseNavLaunchRumiFlagTests(unittest.TestCase):
         with open(LAUNCH_FILE, 'r', encoding='utf-8') as f:
             src = f.read()
         self.assertIn("DeclareLaunchArgument('enable_rumi_driving', default_value='false')", src)
+        self.assertIn("DeclareLaunchArgument('patrol_lookaround', default_value='false')", src)
 
     def test_rosbridge_topics_glob_helper_and_launch_actions(self):
         # Always verify topics_glob logic cleanly even without ROS 2 installed locally.
