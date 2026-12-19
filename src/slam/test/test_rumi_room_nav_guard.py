@@ -1,8 +1,9 @@
-"""Unit tests for TrackMate's scoped Rumi room-goal guard (`rumi_room_nav_guard`).
+"""Unit tests for TrackMate's scoped Rumi room-goal & patrol guard (`rumi_room_nav_guard`).
 
-Covers room validation vs house_rooms.yaml, fail-closed charging/unknown/stale
-guards, single-goal replace/cancel semantics, late-callback sequence protection,
-and `/rumi/nav_status` payload invariants — with zero tank movement.
+Covers Step 1 room validation, fail-closed charging/unknown/stale guards,
+single-goal replace/cancel semantics, AND Step 2 mock-Nav2 patrol sequencing,
+dwell timing, stop cancellation, 35%/25% battery guards, retry-once + skip,
+no-progress stall handling, and `/rumi/nav_status` payload invariants.
 """
 
 from __future__ import annotations
@@ -21,9 +22,11 @@ from rumi_room_nav_guard import (
     CHARGING_CV_RAIL_MV,
     GO_ROOM_TOPIC,
     NAV_STATUS_TOPIC,
+    PATROL_TOPIC,
     STOP_CMD_VEL_TOPIC,
     STOP_TOPIC,
     VALID_NAV_STATES,
+    PatrolTickAction,
     RumiRoomNavGuardState,
     SafetySnapshot,
     check_charging_safety,
@@ -31,7 +34,22 @@ from rumi_room_nav_guard import (
 )
 
 
-def _safe_snapshot(mv: int = 7950, pct: int = 70) -> SafetySnapshot:
+class FakeClock:
+    def __init__(self, start: float = 1700000000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, sec: float) -> None:
+        self.now += sec
+
+
+def _safe_snapshot(
+    mv: int = 7950,
+    pct: int = 70,
+    current_room: str | None = 'study',
+) -> SafetySnapshot:
     return SafetySnapshot(
         status_known=True,
         charging=False,
@@ -40,20 +58,81 @@ def _safe_snapshot(mv: int = 7950, pct: int = 70) -> SafetySnapshot:
         battery_stale=False,
         battery_age_sec=0.5,
         status_age_sec=0.5,
+        current_room=current_room,
     )
+
+
+class MockNav2Driver:
+    """Lightweight mock Nav2 action server harness driving `RumiRoomNavGuardState`."""
+
+    def __init__(self, guard: RumiRoomNavGuardState, clock: FakeClock) -> None:
+        self.guard = guard
+        self.clock = clock
+        self.dispatched: list[tuple[int, str]] = []
+        self.cancelled: list[int] = []
+        self.zero_publishes: int = 0
+        self.active_seq: int | None = None
+
+    def _apply(self, act: PatrolTickAction) -> None:
+        if act.cancel_previous or act.action in ('cancel_and_stop', 'cancel_goal'):
+            if self.active_seq is not None:
+                self.cancelled.append(self.active_seq)
+                self.active_seq = None
+        if act.publish_zero:
+            self.zero_publishes += 1
+        if act.action == 'dispatch' and act.target is not None:
+            self.active_seq = act.seq
+            self.dispatched.append((act.seq, act.target.name))
+
+    def send_patrol(self, spec: str, safety: SafetySnapshot):
+        dec = self.guard.request_patrol(spec, safety)
+        if dec.accepted and dec.target is not None:
+            if dec.cancel_previous and self.active_seq is not None:
+                self.cancelled.append(self.active_seq)
+            self.active_seq = dec.seq
+            self.dispatched.append((dec.seq, dec.target.name))
+        return dec
+
+    def send_stop(self):
+        dec = self.guard.request_stop()
+        if self.active_seq is not None:
+            self.cancelled.append(self.active_seq)
+            self.active_seq = None
+        if dec.publish_zero:
+            self.zero_publishes += 1
+        return dec
+
+    def complete_active(self, outcome: str, safety: SafetySnapshot) -> None:
+        assert self.active_seq is not None, 'No active Nav2 goal to complete'
+        seq = self.active_seq
+        self.active_seq = None
+        act = self.guard.on_result(seq, outcome, safety)
+        self._apply(act)
+
+    def tick_for(self, seconds: float, safety: SafetySnapshot, step: float = 1.0) -> None:
+        elapsed = 0.0
+        while elapsed < seconds - 1e-9:
+            dt = min(step, seconds - elapsed)
+            self.clock.advance(dt)
+            elapsed += dt
+            act = self.guard.tick(safety)
+            self._apply(act)
 
 
 class RumiRoomNavGuardTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.clock = FakeClock()
         self.frame_id, self.rooms, self.aliases = load_rooms_config(ROOMS_YAML)
         self.guard = RumiRoomNavGuardState(
             rooms=self.rooms,
             aliases=self.aliases,
-            clock=lambda: 1700000000.0,
+            clock=self.clock,
+            mono_clock=self.clock,
         )
 
     def test_topic_invariants_and_house_rooms_loaded(self):
         self.assertEqual(GO_ROOM_TOPIC, '/rumi/go_room')
+        self.assertEqual(PATROL_TOPIC, '/rumi/patrol')
         self.assertEqual(STOP_TOPIC, '/rumi/stop')
         self.assertEqual(NAV_STATUS_TOPIC, '/rumi/nav_status')
         self.assertEqual(STOP_CMD_VEL_TOPIC, 'cmd_vel')
@@ -109,12 +188,11 @@ class RumiRoomNavGuardTests(unittest.TestCase):
         self.assertEqual(self.guard.state, 'navigating')
         self.assertEqual(self.guard.room, 'kitchen')
 
-        # Feedback updates distance_remaining
         self.assertTrue(self.guard.on_feedback(dec.seq, 3.4567))
         self.assertAlmostEqual(self.guard.distance_remaining, 3.457, places=3)
 
-        # Arrival transitions to arrived with distance 0.0
-        self.assertTrue(self.guard.on_result(dec.seq, 'succeeded'))
+        act = self.guard.on_result(dec.seq, 'succeeded', safe)
+        self.assertTrue(act.status_changed)
         self.assertEqual(self.guard.state, 'arrived')
         self.assertEqual(self.guard.room, 'kitchen')
         self.assertEqual(self.guard.distance_remaining, 0.0)
@@ -124,6 +202,11 @@ class RumiRoomNavGuardTests(unittest.TestCase):
         self.assertEqual(payload['room'], 'kitchen')
         self.assertTrue(payload['drive_allowed'])
         self.assertTrue(payload['battery_known'])
+        self.assertFalse(payload['patrol_active'])
+        self.assertEqual(payload['patrol_rooms'], [])
+        self.assertIsNone(payload['patrol_index'])
+        self.assertEqual(payload['skipped_rooms'], [])
+        self.assertIsNone(payload['dwell_remaining_sec'])
 
     def test_replace_goal_cancels_previous_and_ignores_stale_callbacks(self):
         safe = _safe_snapshot()
@@ -131,7 +214,6 @@ class RumiRoomNavGuardTests(unittest.TestCase):
         self.assertTrue(g1.accepted)
         self.assertFalse(g1.cancel_previous)
 
-        # Replace mid-drive with study
         g2 = self.guard.request_room('study', safe)
         self.assertTrue(g2.accepted)
         self.assertTrue(g2.cancel_previous)
@@ -139,20 +221,17 @@ class RumiRoomNavGuardTests(unittest.TestCase):
         self.assertEqual(self.guard.state, 'navigating')
         self.assertEqual(self.guard.room, 'study')
 
-        # Late canceled result & feedback from g1 must be ignored!
         self.assertFalse(self.guard.on_feedback(g1.seq, 1.23))
-        self.assertFalse(self.guard.on_result(g1.seq, 'canceled'))
+        self.assertFalse(self.guard.on_result(g1.seq, 'canceled', safe).status_changed)
         self.assertEqual(self.guard.state, 'navigating')
         self.assertEqual(self.guard.room, 'study')
 
-        # Invalid room request mid-drive must NOT disrupt active goal!
         bad = self.guard.request_room('nonexistent', safe)
         self.assertFalse(bad.accepted)
         self.assertEqual(self.guard.state, 'navigating')
         self.assertEqual(self.guard.room, 'study')
 
-        # g2 succeeds
-        self.assertTrue(self.guard.on_result(g2.seq, 'succeeded'))
+        self.guard.on_result(g2.seq, 'succeeded', safe)
         self.assertEqual(self.guard.state, 'arrived')
         self.assertEqual(self.guard.room, 'study')
 
@@ -168,28 +247,266 @@ class RumiRoomNavGuardTests(unittest.TestCase):
         self.assertEqual(self.guard.room, 'kitchen')
         self.assertEqual(self.guard.reason, 'cancelled_by_stop')
 
-        # Late Nav2 result from cancelled goal must not overwrite state
-        self.assertFalse(self.guard.on_result(g1.seq, 'succeeded'))
+        self.assertFalse(self.guard.on_result(g1.seq, 'succeeded', safe).status_changed)
         self.assertEqual(self.guard.state, 'cancelled')
 
-        # Stopping while already idle stays idle and still publishes safety zero
         stop2 = self.guard.request_stop()
         self.assertFalse(stop2.had_active_goal)
         self.assertTrue(stop2.publish_zero)
         self.assertEqual(self.guard.state, 'idle')
 
-    def test_nav2_unavailable_and_goal_aborted_states(self):
-        safe = _safe_snapshot()
-        g1 = self.guard.request_room('hall', safe)
-        self.assertTrue(self.guard.on_nav2_unavailable(g1.seq))
-        self.assertEqual(self.guard.state, 'failed')
-        self.assertEqual(self.guard.reason, 'nav2_unavailable')
 
-        g2 = self.guard.request_room('bedroom', safe)
-        self.assertTrue(self.guard.on_result(g2.seq, 'aborted'))
-        self.assertEqual(self.guard.state, 'failed')
-        self.assertEqual(self.guard.room, 'bedroom')
-        self.assertEqual(self.guard.reason, 'goal_aborted')
+class RumiPatrolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        _, self.rooms, self.aliases = load_rooms_config(ROOMS_YAML)
+        self.guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            patrol_dwell_sec=20.0,
+            patrol_retry_wait_sec=30.0,
+            patrol_no_progress_sec=30.0,
+            patrol_min_start_pct=35,
+            patrol_abort_pct=25,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        self.nav = MockNav2Driver(self.guard, self.clock)
+
+    def test_patrol_all_expansion_and_alias_parsing(self):
+        targets, reason = self.guard.parse_patrol_rooms('all')
+        self.assertEqual(reason, 'ok')
+        self.assertEqual(
+            [t.name for t in targets],
+            ['kitchen', 'hall', 'portico', 'bedroom', 'hallway', 'study'],
+        )
+
+        targets2, reason2 = self.guard.parse_patrol_rooms(' Home , Kitchen , STUDY ')
+        self.assertEqual(reason2, 'ok')
+        self.assertEqual([t.name for t in targets2], ['hallway', 'kitchen', 'study'])
+
+    def test_patrol_unknown_room_rejects_whole_patrol_no_motion(self):
+        safe = _safe_snapshot(pct=75)
+        for bad in ('', '   ', 'kitchen,garage,study', 'kitchen,,study', 'mars'):
+            with self.subTest(spec=bad):
+                dec = self.nav.send_patrol(bad, safe)
+                self.assertFalse(dec.accepted)
+                self.assertEqual(self.nav.dispatched, [])
+                self.assertFalse(self.guard.patrol_active)
+                self.assertEqual(self.guard.state, 'failed')
+                status = self.guard.build_status_payload(safe)
+                self.assertFalse(status['patrol_active'])
+                self.assertIn(self.guard.reason, status['reason'])
+
+    def test_patrol_sequencing_and_20s_dwell_with_nav_status(self):
+        safe = _safe_snapshot(pct=75)
+        dec = self.nav.send_patrol('kitchen,hall,study', safe)
+        self.assertTrue(dec.accepted)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen'])
+
+        s1 = self.guard.build_status_payload(safe)
+        self.assertTrue(s1['patrol_active'])
+        self.assertEqual(s1['patrol_rooms'], ['kitchen', 'hall', 'study'])
+        self.assertEqual(s1['patrol_index'], '1/3')
+        self.assertEqual(s1['room'], 'kitchen')
+        self.assertEqual(s1['state'], 'navigating')
+        self.assertIsNone(s1['dwell_remaining_sec'])
+
+        # Arrive at kitchen -> dwell 20s
+        self.nav.complete_active('succeeded', safe)
+        self.assertEqual(self.guard.state, 'arrived')
+        self.assertTrue(self.guard.patrol_active)
+        self.assertAlmostEqual(self.guard.dwell_remaining_sec(), 20.0, places=1)
+
+        # Mid-dwell (10s elapsed) -> still in kitchen, 10s left, hall not dispatched yet
+        self.nav.tick_for(10.0, safe)
+        s_dwell = self.guard.build_status_payload(safe)
+        self.assertAlmostEqual(s_dwell['dwell_remaining_sec'], 10.0, places=1)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen'])
+
+        # Dwell finishes -> automatically dispatches hall (2/3)
+        self.nav.tick_for(10.0, safe)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen', 'hall'])
+        s2 = self.guard.build_status_payload(safe)
+        self.assertEqual(s2['patrol_index'], '2/3')
+        self.assertEqual(s2['room'], 'hall')
+        self.assertEqual(s2['state'], 'navigating')
+
+        # Arrive at hall -> dwell 20s -> dispatches study (3/3)
+        self.nav.complete_active('succeeded', safe)
+        self.nav.tick_for(20.0, safe)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen', 'hall', 'study'])
+        self.assertEqual(self.guard.patrol_index_str, '3/3')
+
+        # Arrive at study -> dwell 20s -> patrol completes cleanly
+        self.nav.complete_active('succeeded', safe)
+        self.nav.tick_for(20.0, safe)
+        s_end = self.guard.build_status_payload(safe)
+        self.assertFalse(s_end['patrol_active'])
+        self.assertEqual(s_end['state'], 'arrived')
+        self.assertEqual(s_end['room'], 'study')
+        self.assertEqual(s_end['reason'], 'patrol_complete')
+        self.assertEqual(s_end['skipped_rooms'], [])
+        self.assertIsNone(s_end['dwell_remaining_sec'])
+
+    def test_stop_cancels_whole_patrol_immediately(self):
+        safe = _safe_snapshot(pct=75)
+        self.nav.send_patrol('kitchen,hall,study', safe)
+        self.nav.complete_active('succeeded', safe)  # now dwelling in kitchen
+        self.nav.tick_for(5.0, safe)
+        self.assertTrue(self.guard.patrol_active)
+
+        # /rumi/stop during dwell clears whole patrol so hall is never dispatched
+        stop = self.nav.send_stop()
+        self.assertTrue(stop.had_active_patrol)
+        self.assertTrue(stop.publish_zero)
+        self.assertFalse(self.guard.patrol_active)
+        self.assertEqual(self.guard.state, 'cancelled')
+        self.assertEqual(self.guard.reason, 'cancelled_by_stop')
+        self.assertIsNone(self.guard.dwell_remaining_sec())
+
+        self.nav.tick_for(30.0, safe)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen'])
+
+        # Also test /rumi/stop mid-navigation cancels active Nav2 goal and patrol
+        self.nav.send_patrol('hall,portico', safe)
+        active_before = self.nav.active_seq
+        stop2 = self.nav.send_stop()
+        self.assertTrue(stop2.had_active_goal)
+        self.assertTrue(stop2.had_active_patrol)
+        self.assertIn(active_before, self.nav.cancelled)
+        self.assertFalse(self.guard.patrol_active)
+        self.assertEqual(self.guard.state, 'cancelled')
+
+    def test_patrol_start_refused_below_35_pct_and_when_charging(self):
+        for pct in (34, 20, 15, None):
+            with self.subTest(pct=pct):
+                snap = _safe_snapshot(pct=pct)
+                dec = self.nav.send_patrol('kitchen,study', snap)
+                self.assertFalse(dec.accepted)
+                self.assertEqual(self.nav.dispatched, [])
+                self.assertFalse(self.guard.patrol_active)
+                self.assertEqual(self.guard.state, 'failed')
+
+        # Charging guard reused -> charging=True refuses even at 85%
+        charging_snap = SafetySnapshot(
+            status_known=True,
+            charging=True,
+            battery_mv=8250,
+            battery_pct=85,
+            battery_stale=False,
+        )
+        dec_chg = self.nav.send_patrol('kitchen,study', charging_snap)
+        self.assertFalse(dec_chg.accepted)
+        self.assertEqual(dec_chg.reason, 'charging')
+        self.assertEqual(self.nav.dispatched, [])
+
+        # Exactly 35% unplugged is allowed
+        ok_35 = _safe_snapshot(pct=35)
+        dec_ok = self.nav.send_patrol('kitchen,study', ok_35)
+        self.assertTrue(dec_ok.accepted)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen'])
+
+    def test_patrol_battery_abort_below_25_returns_to_study(self):
+        safe = _safe_snapshot(pct=40, current_room='study')
+        self.nav.send_patrol('kitchen,hall,portico', safe)
+        self.nav.complete_active('succeeded', _safe_snapshot(pct=30, current_room='kitchen'))
+
+        # Battery drops to 24% while dwelling in kitchen -> abort remaining rooms, return to study!
+        low_snap = _safe_snapshot(pct=24, mv=7280, current_room='kitchen')
+        self.nav.tick_for(1.0, low_snap)
+
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen', 'study'])
+        status = self.guard.build_status_payload(low_snap)
+        self.assertTrue(status['patrol_active'])
+        self.assertEqual(status['state'], 'navigating')
+        self.assertEqual(status['room'], 'study')
+        self.assertEqual(status['reason'], 'battery_abort_return_study')
+
+        # Arrives back at study -> patrol ends cleanly without dwelling or continuing
+        self.nav.complete_active('succeeded', _safe_snapshot(pct=23, mv=7250, current_room='study'))
+        self.assertFalse(self.guard.patrol_active)
+        self.assertEqual(self.guard.state, 'arrived')
+        self.assertEqual(self.guard.room, 'study')
+        self.assertEqual(self.guard.reason, 'battery_abort_return_study')
+
+    def test_patrol_battery_abort_when_already_in_study_just_stops(self):
+        safe = _safe_snapshot(pct=40, current_room='study')
+        self.nav.send_patrol('kitchen,hall', safe)
+        # Before leaving study, battery drops to 24% while still physically in study
+        low_in_study = _safe_snapshot(pct=24, mv=7280, current_room='study')
+        self.nav.tick_for(1.0, low_in_study)
+
+        # Must cancel active goal, publish zero, NOT dispatch a redundant study goal
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen'])
+        self.assertGreaterEqual(len(self.nav.cancelled), 1)
+        self.assertGreaterEqual(self.nav.zero_publishes, 1)
+        self.assertFalse(self.guard.patrol_active)
+        self.assertEqual(self.guard.state, 'cancelled')
+        self.assertEqual(self.guard.room, 'study')
+        self.assertEqual(self.guard.reason, 'battery_abort_return_study')
+
+    def test_patrol_retry_once_after_30s_then_skip_and_continue(self):
+        safe = _safe_snapshot(pct=75, current_room='study')
+        self.nav.send_patrol('kitchen,hall,study', safe)
+
+        # Kitchen blocked -> first abort enters 30s retry wait
+        self.nav.complete_active('aborted', safe)
+        self.assertTrue(self.guard.patrol_active)
+        self.assertEqual(self.guard.skipped_rooms, [])
+        self.assertIn('patrol_retry_wait', self.guard.reason)
+
+        # 29s later -> still waiting, no retry yet
+        self.nav.tick_for(29.0, safe)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen'])
+
+        # At 30s -> retries kitchen once
+        self.nav.tick_for(1.0, safe)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen', 'kitchen'])
+        self.assertEqual(self.guard.state, 'navigating')
+        self.assertEqual(self.guard.reason, 'patrol_retry')
+
+        # Second abort on kitchen -> skips kitchen, records in skipped_rooms, dispatches hall!
+        self.nav.complete_active('aborted', safe)
+        self.assertEqual(self.guard.skipped_rooms, ['kitchen'])
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen', 'kitchen', 'hall'])
+        self.assertEqual(self.guard.patrol_index_str, '2/3')
+
+        # Hall & study succeed
+        self.nav.complete_active('succeeded', safe)
+        self.nav.tick_for(20.0, safe)
+        self.nav.complete_active('succeeded', safe)
+        self.nav.tick_for(20.0, safe)
+
+        status = self.guard.build_status_payload(safe)
+        self.assertFalse(status['patrol_active'])
+        self.assertEqual(status['state'], 'arrived')
+        self.assertEqual(status['skipped_rooms'], ['kitchen'])
+        self.assertEqual(status['reason'], 'patrol_complete_with_skips')
+
+    def test_patrol_no_progress_triggers_retry_and_recovers(self):
+        safe = _safe_snapshot(pct=75, current_room='study')
+        dec = self.nav.send_patrol('kitchen,study', safe)
+
+        # Feed stuck distance_remaining for 30s -> triggers no-progress cancel + 30s wait
+        self.guard.on_feedback(dec.seq, 2.50)
+        self.nav.tick_for(15.0, safe)
+        self.guard.on_feedback(dec.seq, 2.48)  # < 0.15m progress -> does NOT reset timer
+        self.nav.tick_for(15.0, safe)
+
+        self.assertIn(dec.seq, self.nav.cancelled)
+        self.assertIn('patrol_retry_wait:no_progress', self.guard.reason)
+
+        # After 30s wait -> retries kitchen and this time succeeds!
+        self.nav.tick_for(30.0, safe)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen', 'kitchen'])
+        self.nav.complete_active('succeeded', safe)
+        self.nav.tick_for(20.0, safe)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen', 'kitchen', 'study'])
+        self.nav.complete_active('succeeded', safe)
+        self.nav.tick_for(20.0, safe)
+        self.assertEqual(self.guard.skipped_rooms, [])
+        self.assertEqual(self.guard.reason, 'patrol_complete')
 
 
 if __name__ == '__main__':

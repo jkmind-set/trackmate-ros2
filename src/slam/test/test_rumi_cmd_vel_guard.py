@@ -274,18 +274,32 @@ class HouseNavLaunchRumiFlagTests(unittest.TestCase):
             build_glob = mod.build_rosbridge_topics_glob
 
         disabled_topics = ast.literal_eval(build_glob(False))
-        for rumi_topic in ('/rumi/cmd_vel', '/rumi/go_room', '/rumi/stop', '/rumi/nav_status'):
+        expected_telemetry = [
+            '/ros_robot_controller/battery',
+            '/scan_raw',
+            '/odom',
+            '/odom_raw',
+            '/amcl_pose',
+            '/imu',
+            '/map',
+            '/tf',
+            '/tf_static',
+        ]
+        rumi_topics = [
+            '/rumi/cmd_vel',
+            '/rumi/go_room',
+            '/rumi/patrol',
+            '/rumi/stop',
+            '/rumi/nav_status',
+        ]
+        self.assertEqual(set(disabled_topics), set(expected_telemetry))
+        for rumi_topic in rumi_topics:
             self.assertNotIn(rumi_topic, disabled_topics)
-        self.assertNotIn('/cmd_vel', disabled_topics)
-        self.assertNotIn('cmd_vel', disabled_topics)
-        self.assertNotIn('/controller/cmd_vel', disabled_topics)
-        self.assertNotIn('/app/cmd_vel', disabled_topics)
         self.assertEqual(len(disabled_topics), 9)
 
         enabled_topics = ast.literal_eval(build_glob(True))
-        for rumi_topic in ('/rumi/cmd_vel', '/rumi/go_room', '/rumi/stop', '/rumi/nav_status'):
-            self.assertIn(rumi_topic, enabled_topics)
-        self.assertEqual(len(enabled_topics), 13)
+        self.assertEqual(set(enabled_topics), set(expected_telemetry) | set(rumi_topics))
+        self.assertEqual(len(enabled_topics), 14)
         for blocked in ('/cmd_vel', 'cmd_vel', '/controller/cmd_vel', '/app/cmd_vel', '/ros_robot_controller/set_motor'):
             self.assertNotIn(blocked, enabled_topics)
 

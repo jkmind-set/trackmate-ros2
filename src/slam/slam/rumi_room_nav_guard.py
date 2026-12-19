@@ -1,14 +1,18 @@
-"""Scoped, fail-closed Nav2 room-goal proxy for Rumi embodiment (Step 1).
+"""Scoped, fail-closed Nav2 room-goal & patrol proxy for Rumi embodiment (Steps 1–2).
 
 Topics (exposed over rosbridge ONLY when `enable_rumi_driving:=true`):
-  - Input  `/rumi/go_room`    (`std_msgs/String`): room name validated against `house_rooms.yaml`
-  - Input  `/rumi/stop`       (`std_msgs/String`): cancel active goal and zero `cmd_vel`
-  - Output `/rumi/nav_status` (`std_msgs/String`): JSON status (`idle|navigating|arrived|failed|cancelled` + room)
+  - Input  `/rumi/go_room`    (`std_msgs/String`): single room validated against `house_rooms.yaml`
+  - Input  `/rumi/patrol`     (`std_msgs/String`): comma-separated rooms or `"all"`
+  - Input  `/rumi/stop`       (`std_msgs/String`): cancel active goal/patrol and zero `cmd_vel`
+  - Output `/rumi/nav_status` (`std_msgs/String`): JSON status (Step 1 fields + Step 2 patrol fields)
 
 Guardrails:
-  - Fail-closed charging guard: refuses to dispatch goals if charging, unknown,
-    stale, or above CV charging voltage rail (>= 8340 mV).
-  - One goal at a time with clean replace/cancel semantics (monotonic sequence IDs).
+  - Fail-closed charging guard (shared by single goals AND patrols): refuses motion
+    when charging, unknown, stale, or >= 8340 mV CV charging rail.
+  - Patrol battery guard: refuse start < 35%; mid-patrol < 25% aborts remaining rooms
+    and returns to `study` (or stops immediately if already in `study`).
+  - Skip-and-continue: failed/aborted or no-progress room waits 30 s, retries once,
+    then skips the room and continues the patrol.
   - Stops publish zero Twist ONLY onto audited clamped `cmd_vel` (never `/controller/cmd_vel`).
   - Never touches, reads, or exposes TrackMate's HTTP master token.
 """
@@ -27,16 +31,27 @@ from typing import Any, Callable
 import yaml
 
 GO_ROOM_TOPIC = '/rumi/go_room'
+PATROL_TOPIC = '/rumi/patrol'
 STOP_TOPIC = '/rumi/stop'
 NAV_STATUS_TOPIC = '/rumi/nav_status'
 STOP_CMD_VEL_TOPIC = 'cmd_vel'  # Audited clamped path ONLY.
 
 VALID_NAV_STATES = ('idle', 'navigating', 'arrived', 'failed', 'cancelled')
+PATROL_ALL_ORDER = ('kitchen', 'hall', 'portico', 'bedroom', 'hallway', 'study')
+RETURN_ROOM_NAME = 'study'
+
 CHARGING_CV_RAIL_MV = 8340
 DEFAULT_BATTERY_STALE_SEC = 15.0
 DEFAULT_STATUS_STALE_SEC = 15.0
 DEFAULT_API_STATUS_URL = 'http://127.0.0.1:8090/api/status'
-DEFAULT_STATUS_HEARTBEAT_SEC = 2.0
+DEFAULT_STATUS_HEARTBEAT_SEC = 1.0
+
+DEFAULT_PATROL_DWELL_SEC = 20.0
+DEFAULT_PATROL_RETRY_WAIT_SEC = 30.0
+DEFAULT_PATROL_NO_PROGRESS_SEC = 30.0
+DEFAULT_PATROL_PROGRESS_MIN_M = 0.15
+DEFAULT_PATROL_MIN_START_PCT = 35
+DEFAULT_PATROL_ABORT_PCT = 25
 
 
 @dataclass(frozen=True)
@@ -50,7 +65,7 @@ class RoomTarget:
 
 @dataclass(frozen=True)
 class SafetySnapshot:
-    """Point-in-time battery & charging snapshot used by the fail-closed guard."""
+    """Point-in-time battery, charging & localization snapshot for fail-closed guards."""
 
     status_known: bool = False
     charging: bool | None = None
@@ -59,11 +74,12 @@ class SafetySnapshot:
     battery_stale: bool = True
     battery_age_sec: float | None = None
     status_age_sec: float | None = None
+    current_room: str | None = None
 
 
 @dataclass(frozen=True)
 class RoomGoalDecision:
-    """Decision returned by `RumiRoomNavGuardState.request_room()`."""
+    """Decision returned by `request_room()` or `request_patrol()`."""
 
     accepted: bool
     seq: int
@@ -74,12 +90,26 @@ class RoomGoalDecision:
 
 @dataclass(frozen=True)
 class StopDecision:
-    """Decision returned by `RumiRoomNavGuardState.request_stop()`."""
+    """Decision returned by `request_stop()`."""
 
     seq: int
     had_active_goal: bool
+    had_active_patrol: bool
     publish_zero: bool
     reason: str
+
+
+@dataclass(frozen=True)
+class PatrolTickAction:
+    """Action returned by `tick()` or `on_result()` for the ROS node / mock Nav2 driver."""
+
+    action: str = 'none'  # 'none' | 'dispatch' | 'cancel_and_stop' | 'cancel_goal'
+    seq: int = 0
+    target: RoomTarget | None = None
+    cancel_previous: bool = False
+    publish_zero: bool = False
+    status_changed: bool = False
+    reason: str = ''
 
 
 def load_rooms_config(rooms_yaml: str) -> tuple[str, dict[str, RoomTarget], dict[str, str]]:
@@ -143,11 +173,12 @@ def check_charging_safety(
 
 
 class RumiRoomNavGuardState:
-    """Pure-Python deterministic state machine for scoped room goals.
+    """Pure-Python deterministic state machine for scoped room goals & patrols.
 
     Separated from rclpy so room validation, fail-closed charging checks,
-    single-goal replace/cancel semantics, and `/rumi/nav_status` payloads are
-    thoroughly unit-tested without moving hardware.
+    battery thresholds (35% start / 25% abort-to-study), dwell timing,
+    retry-once-then-skip, and `/rumi/nav_status` payloads are thoroughly
+    unit-tested with a mock Nav2 driver without moving hardware.
     """
 
     def __init__(
@@ -157,19 +188,47 @@ class RumiRoomNavGuardState:
         aliases: dict[str, str] | None = None,
         battery_stale_sec: float = DEFAULT_BATTERY_STALE_SEC,
         status_stale_sec: float = DEFAULT_STATUS_STALE_SEC,
+        patrol_dwell_sec: float = DEFAULT_PATROL_DWELL_SEC,
+        patrol_retry_wait_sec: float = DEFAULT_PATROL_RETRY_WAIT_SEC,
+        patrol_no_progress_sec: float = DEFAULT_PATROL_NO_PROGRESS_SEC,
+        patrol_progress_min_m: float = DEFAULT_PATROL_PROGRESS_MIN_M,
+        patrol_min_start_pct: int = DEFAULT_PATROL_MIN_START_PCT,
+        patrol_abort_pct: int = DEFAULT_PATROL_ABORT_PCT,
         clock: Callable[[], float] = time.time,
+        mono_clock: Callable[[], float] | None = None,
     ) -> None:
         self.rooms = dict(rooms)
         self.aliases = dict(aliases or {})
         self.battery_stale_sec = float(battery_stale_sec)
         self.status_stale_sec = float(status_stale_sec)
+        self.patrol_dwell_sec = max(0.0, float(patrol_dwell_sec))
+        self.patrol_retry_wait_sec = max(0.0, float(patrol_retry_wait_sec))
+        self.patrol_no_progress_sec = max(1.0, float(patrol_no_progress_sec))
+        self.patrol_progress_min_m = max(0.01, float(patrol_progress_min_m))
+        self.patrol_min_start_pct = int(patrol_min_start_pct)
+        self.patrol_abort_pct = int(patrol_abort_pct)
         self._clock = clock
+        self._mono = mono_clock if mono_clock is not None else clock
 
+        # Core Step 1 state
         self.state: str = 'idle'
         self.room: str | None = None
         self.reason: str = 'ready'
         self.distance_remaining: float | None = None
         self._seq: int = 0
+
+        # Step 2 patrol state
+        self.patrol_active: bool = False
+        self.patrol_rooms: list[str] = []
+        self._patrol_idx: int = 0
+        self.skipped_rooms: list[str] = []
+        self._patrol_phase: str = 'none'  # 'none' | 'navigating' | 'dwelling' | 'retry_wait' | 'abort_study'
+        self._patrol_retry_count: int = 0
+        self._patrol_succeeded_count: int = 0
+        self._phase_deadline: float | None = None
+        self._leg_started_at: float | None = None
+        self._best_distance: float | None = None
+        self._last_progress_at: float | None = None
 
     @property
     def seq(self) -> int:
@@ -179,6 +238,25 @@ class RumiRoomNavGuardState:
     def is_navigating(self) -> bool:
         return self.state == 'navigating'
 
+    @property
+    def has_active_goal(self) -> bool:
+        if self.patrol_active:
+            return self._patrol_phase in ('navigating', 'abort_study')
+        return self.state == 'navigating'
+
+    @property
+    def patrol_index_str(self) -> str | None:
+        if not self.patrol_active or not self.patrol_rooms:
+            return None
+        display_idx = min(self._patrol_idx + 1, len(self.patrol_rooms))
+        return f'{display_idx}/{len(self.patrol_rooms)}'
+
+    def dwell_remaining_sec(self) -> float | None:
+        if not self.patrol_active or self._patrol_phase != 'dwelling' or self._phase_deadline is None:
+            return None
+        rem = max(0.0, self._phase_deadline - self._mono())
+        return round(rem, 1)
+
     def resolve_room(self, room_raw: str) -> RoomTarget | None:
         key = str(room_raw or '').strip().lower()
         if not key:
@@ -186,12 +264,83 @@ class RumiRoomNavGuardState:
         key = self.aliases.get(key, key)
         return self.rooms.get(key)
 
+    def parse_patrol_rooms(self, spec_raw: str) -> tuple[list[RoomTarget] | None, str]:
+        """Parse comma-separated room list or `'all'`. Rejects whole patrol if ANY entry is invalid."""
+        raw = str(spec_raw or '').strip()
+        if not raw:
+            return None, 'empty_patrol'
+
+        if raw.lower() == 'all':
+            names = [r for r in PATROL_ALL_ORDER if r in self.rooms]
+            # Include any extra rooms from house_rooms.yaml not in default order
+            for r in sorted(self.rooms.keys()):
+                if r not in names:
+                    names.append(r)
+            if not names:
+                return None, 'empty_patrol'
+            return [self.rooms[r] for r in names], 'ok'
+
+        parts = raw.split(',')
+        targets: list[RoomTarget] = []
+        for part in parts:
+            token = part.strip().lower()
+            if not token:
+                return None, 'empty_room_in_patrol'
+            target = self.resolve_room(token)
+            if target is None:
+                return None, f'unknown_room:{token}'
+            targets.append(target)
+
+        if not targets:
+            return None, 'empty_patrol'
+        return targets, 'ok'
+
+    def _clear_patrol_state(self, *, keep_history: bool = False) -> None:
+        self.patrol_active = False
+        self._patrol_phase = 'none'
+        self._patrol_retry_count = 0
+        self._phase_deadline = None
+        self._leg_started_at = None
+        self._best_distance = None
+        self._last_progress_at = None
+        if not keep_history:
+            self.patrol_rooms = []
+            self._patrol_idx = 0
+            self.skipped_rooms = []
+            self._patrol_succeeded_count = 0
+
+    def _reset_progress_tracker(self) -> None:
+        now = self._mono()
+        self._leg_started_at = now
+        self._best_distance = None
+        self._last_progress_at = now
+
+    def _start_patrol_leg(self, target: RoomTarget, *, reason: str, cancel_previous: bool) -> PatrolTickAction:
+        self._seq += 1
+        self.state = 'navigating'
+        self.room = target.name
+        self.reason = reason
+        self.distance_remaining = None
+        self._patrol_phase = 'navigating'
+        self._phase_deadline = None
+        self._reset_progress_tracker()
+        return PatrolTickAction(
+            action='dispatch',
+            seq=self._seq,
+            target=target,
+            cancel_previous=cancel_previous,
+            status_changed=True,
+            reason=reason,
+        )
+
+    # ---------- Step 1 Single Room Goal ----------
+
     def request_room(self, room_raw: str, safety: SafetySnapshot) -> RoomGoalDecision:
         """Validate room + fail-closed charging guard and transition state if accepted."""
         raw_clean = str(room_raw or '').strip().lower()
         target = self.resolve_room(raw_clean)
         if target is None:
-            if not self.is_navigating:
+            if not self.is_navigating and not self.patrol_active:
                 self.state = 'failed'
                 self.room = raw_clean or None
                 self.reason = f'unknown_room:{raw_clean}' if raw_clean else 'empty_room'
@@ -210,7 +359,7 @@ class RumiRoomNavGuardState:
             status_stale_sec=self.status_stale_sec,
         )
         if not allowed:
-            if not self.is_navigating:
+            if not self.is_navigating and not self.patrol_active:
                 self.state = 'failed'
                 self.room = target.name
                 self.reason = deny_reason
@@ -223,7 +372,8 @@ class RumiRoomNavGuardState:
                 reason=deny_reason,
             )
 
-        replacing = self.is_navigating
+        replacing = self.has_active_goal or self.patrol_active
+        self._clear_patrol_state(keep_history=False)
         self._seq += 1
         self.state = 'navigating'
         self.room = target.name
@@ -237,17 +387,111 @@ class RumiRoomNavGuardState:
             reason=self.reason,
         )
 
+    # ---------- Step 2 Patrol Primitive ----------
+
+    def request_patrol(self, spec_raw: str, safety: SafetySnapshot) -> RoomGoalDecision:
+        """Validate full room list, reuse fail-closed charging guard, check >=35% battery, start patrol."""
+        targets, parse_reason = self.parse_patrol_rooms(spec_raw)
+        if targets is None:
+            if not self.is_navigating and not self.patrol_active:
+                self.state = 'failed'
+                self.room = None
+                self.reason = parse_reason
+                self.distance_remaining = None
+            return RoomGoalDecision(
+                accepted=False,
+                seq=self._seq,
+                target=None,
+                cancel_previous=False,
+                reason=parse_reason,
+            )
+
+        # Reuse Step 1 fail-closed charging & battery telemetry guard (never duplicated)
+        allowed, deny_reason = check_charging_safety(
+            safety,
+            battery_stale_sec=self.battery_stale_sec,
+            status_stale_sec=self.status_stale_sec,
+        )
+        if not allowed:
+            if not self.is_navigating and not self.patrol_active:
+                self.state = 'failed'
+                self.room = targets[0].name
+                self.reason = deny_reason
+                self.distance_remaining = None
+            return RoomGoalDecision(
+                accepted=False,
+                seq=self._seq,
+                target=None,
+                cancel_previous=False,
+                reason=deny_reason,
+            )
+
+        # Patrol start battery threshold (fail-closed if pct unknown or < 35%)
+        if safety.battery_pct is None:
+            if not self.is_navigating and not self.patrol_active:
+                self.state = 'failed'
+                self.room = targets[0].name
+                self.reason = 'battery_pct_unknown'
+                self.distance_remaining = None
+            return RoomGoalDecision(
+                accepted=False,
+                seq=self._seq,
+                target=None,
+                cancel_previous=False,
+                reason='battery_pct_unknown',
+            )
+        if safety.battery_pct < self.patrol_min_start_pct:
+            deny = 'battery_below_patrol_start_threshold'
+            if not self.is_navigating and not self.patrol_active:
+                self.state = 'failed'
+                self.room = targets[0].name
+                self.reason = deny
+                self.distance_remaining = None
+            return RoomGoalDecision(
+                accepted=False,
+                seq=self._seq,
+                target=None,
+                cancel_previous=False,
+                reason=deny,
+            )
+
+        replacing = self.has_active_goal or self.patrol_active
+        self.patrol_active = True
+        self.patrol_rooms = [t.name for t in targets]
+        self._patrol_idx = 0
+        self.skipped_rooms = []
+        self._patrol_retry_count = 0
+        self._patrol_succeeded_count = 0
+        first_target = targets[0]
+        act = self._start_patrol_leg(
+            first_target,
+            reason='patrol_replaced' if replacing else 'patrol_started',
+            cancel_previous=replacing,
+        )
+        return RoomGoalDecision(
+            accepted=True,
+            seq=act.seq,
+            target=first_target,
+            cancel_previous=replacing,
+            reason=act.reason,
+        )
+
+    # ---------- Stop / Cancel ----------
+
     def request_stop(self) -> StopDecision:
-        """Cancel any active goal and transition cleanly."""
-        had_active = self.is_navigating
+        """Cancel any active goal and/or patrol immediately."""
+        had_goal = self.has_active_goal
+        had_patrol = self.patrol_active
         self._seq += 1
-        if had_active:
+        self._clear_patrol_state(keep_history=had_patrol)
+        if had_goal or had_patrol:
             self.state = 'cancelled'
             self.reason = 'cancelled_by_stop'
             self.distance_remaining = None
             return StopDecision(
                 seq=self._seq,
-                had_active_goal=True,
+                had_active_goal=had_goal,
+                had_active_patrol=had_patrol,
                 publish_zero=True,
                 reason='cancelled_by_stop',
             )
@@ -258,51 +502,309 @@ class RumiRoomNavGuardState:
         return StopDecision(
             seq=self._seq,
             had_active_goal=False,
+            had_active_patrol=False,
             publish_zero=True,
             reason='stopped_idle',
         )
 
-    def on_nav2_unavailable(self, seq: int) -> bool:
+    # ---------- Patrol Battery Abort & Skip/Retry Helpers ----------
+
+    def _trigger_battery_abort(self, safety: SafetySnapshot) -> PatrolTickAction:
+        """Abort remaining patrol rooms below 25% and return to study (or stop if already in study)."""
+        had_goal = self.has_active_goal
+        already_in_study = (
+            (safety.current_room or '').strip().lower() == RETURN_ROOM_NAME
+            or (self.room == RETURN_ROOM_NAME and self._patrol_phase == 'dwelling')
+        )
+        study_target = self.rooms.get(RETURN_ROOM_NAME)
+
+        if already_in_study or study_target is None or safety.charging is True:
+            self._seq += 1
+            self._clear_patrol_state(keep_history=True)
+            self.state = 'cancelled'
+            self.room = RETURN_ROOM_NAME if already_in_study else self.room
+            self.reason = 'battery_abort_return_study'
+            self.distance_remaining = None
+            return PatrolTickAction(
+                action='cancel_and_stop',
+                seq=self._seq,
+                cancel_previous=had_goal,
+                publish_zero=True,
+                status_changed=True,
+                reason='battery_abort_return_study',
+            )
+
+        # Dispatch study as the final return goal
+        self._seq += 1
+        self._patrol_phase = 'abort_study'
+        self._patrol_retry_count = 0
+        self._phase_deadline = None
+        self.state = 'navigating'
+        self.room = study_target.name
+        self.reason = 'battery_abort_return_study'
+        self.distance_remaining = None
+        self._reset_progress_tracker()
+        return PatrolTickAction(
+            action='dispatch',
+            seq=self._seq,
+            target=study_target,
+            cancel_previous=had_goal,
+            status_changed=True,
+            reason='battery_abort_return_study',
+        )
+
+    def _advance_after_room_done(self, safety: SafetySnapshot) -> PatrolTickAction:
+        """Advance to the next patrol room or finish patrol cleanly."""
+        self._patrol_retry_count = 0
+        self._patrol_idx += 1
+        if self._patrol_idx >= len(self.patrol_rooms):
+            had_skips = bool(self.skipped_rooms)
+            self._clear_patrol_state(keep_history=True)
+            if self._patrol_succeeded_count > 0:
+                self.state = 'arrived'
+                self.reason = 'patrol_complete_with_skips' if had_skips else 'patrol_complete'
+            else:
+                self.state = 'failed'
+                self.reason = 'patrol_all_rooms_skipped'
+            self.distance_remaining = 0.0 if self.state == 'arrived' else None
+            return PatrolTickAction(action='none', status_changed=True, reason=self.reason)
+
+        # Before dispatching next room, check charging & <25% battery abort
+        if safety.charging is True:
+            self._seq += 1
+            self._clear_patrol_state(keep_history=True)
+            self.state = 'cancelled'
+            self.reason = 'charging'
+            self.distance_remaining = None
+            return PatrolTickAction(
+                action='cancel_and_stop',
+                seq=self._seq,
+                publish_zero=True,
+                status_changed=True,
+                reason='charging',
+            )
+
+        if safety.battery_pct is not None and safety.battery_pct < self.patrol_abort_pct:
+            return self._trigger_battery_abort(safety)
+
+        next_name = self.patrol_rooms[self._patrol_idx]
+        next_target = self.rooms[next_name]
+        return self._start_patrol_leg(next_target, reason='patrol_next_room', cancel_previous=False)
+
+    def _handle_patrol_leg_failure(self, failure_reason: str, safety: SafetySnapshot) -> PatrolTickAction:
+        """Wait 30s and retry once; on second failure skip room and continue patrol."""
+        if self._patrol_phase == 'abort_study':
+            if self._patrol_retry_count == 0:
+                self._patrol_retry_count = 1
+                self._patrol_phase = 'retry_wait'
+                self._phase_deadline = self._mono() + self.patrol_retry_wait_sec
+                self.state = 'failed'
+                self.reason = 'battery_abort_return_study'
+                self.distance_remaining = None
+                return PatrolTickAction(action='none', status_changed=True, reason='patrol_retry_wait')
+            self._clear_patrol_state(keep_history=True)
+            self.state = 'failed'
+            self.reason = 'battery_abort_study_failed'
+            self.distance_remaining = None
+            return PatrolTickAction(action='none', status_changed=True, reason=self.reason)
+
+        current_room = self.patrol_rooms[self._patrol_idx]
+        if self._patrol_retry_count == 0:
+            self._patrol_retry_count = 1
+            self._patrol_phase = 'retry_wait'
+            self._phase_deadline = self._mono() + self.patrol_retry_wait_sec
+            self.state = 'failed'
+            self.room = current_room
+            self.reason = f'patrol_retry_wait:{failure_reason}'
+            self.distance_remaining = None
+            return PatrolTickAction(action='none', status_changed=True, reason=self.reason)
+
+        # Second failure -> skip room and continue patrol!
+        if current_room not in self.skipped_rooms:
+            self.skipped_rooms.append(current_room)
+        return self._advance_after_room_done(safety)
+
+    # ---------- Nav2 Callbacks & Periodic Tick ----------
+
+    def on_nav2_unavailable(self, seq: int, safety: SafetySnapshot | None = None) -> PatrolTickAction:
         if seq != self._seq:
-            return False
+            return PatrolTickAction()
+        if self.patrol_active:
+            return self._handle_patrol_leg_failure('nav2_unavailable', safety or SafetySnapshot())
         self.state = 'failed'
         self.reason = 'nav2_unavailable'
         self.distance_remaining = None
-        return True
+        return PatrolTickAction(action='none', status_changed=True, reason='nav2_unavailable')
 
-    def on_goal_rejected(self, seq: int) -> bool:
+    def on_goal_rejected(self, seq: int, safety: SafetySnapshot | None = None) -> PatrolTickAction:
         if seq != self._seq:
-            return False
+            return PatrolTickAction()
+        if self.patrol_active:
+            return self._handle_patrol_leg_failure('goal_rejected', safety or SafetySnapshot())
         self.state = 'failed'
         self.reason = 'goal_rejected'
         self.distance_remaining = None
-        return True
+        return PatrolTickAction(action='none', status_changed=True, reason='goal_rejected')
 
     def on_feedback(self, seq: int, distance_remaining: float | None) -> bool:
         if seq != self._seq or self.state != 'navigating':
             return False
         if distance_remaining is not None and math.isfinite(distance_remaining):
-            self.distance_remaining = round(float(distance_remaining), 3)
+            d = float(distance_remaining)
+            self.distance_remaining = round(d, 3)
+            if self.patrol_active and self._patrol_phase in ('navigating', 'abort_study'):
+                if self._best_distance is None or (self._best_distance - d) >= self.patrol_progress_min_m:
+                    self._best_distance = d
+                    self._last_progress_at = self._mono()
         return True
 
-    def on_result(self, seq: int, outcome: str) -> bool:
+    def on_result(self, seq: int, outcome: str, safety: SafetySnapshot | None = None) -> PatrolTickAction:
         """Record terminal Nav2 outcome ('succeeded' | 'canceled' | 'aborted' | 'failed')."""
         if seq != self._seq:
-            return False
+            return PatrolTickAction()
         norm = str(outcome or '').strip().lower()
+        snap = safety or SafetySnapshot()
+
+        if not self.patrol_active:
+            if norm == 'succeeded':
+                self.state = 'arrived'
+                self.reason = 'ok'
+                self.distance_remaining = 0.0
+            elif norm in ('canceled', 'cancelled'):
+                self.state = 'cancelled'
+                self.reason = 'cancelled'
+                self.distance_remaining = None
+            else:
+                self.state = 'failed'
+                self.reason = f'goal_{norm}' if norm else 'goal_failed'
+                self.distance_remaining = None
+            return PatrolTickAction(action='none', status_changed=True, reason=self.reason)
+
+        # Patrol mode terminal Nav2 outcome
         if norm == 'succeeded':
+            if self._patrol_phase == 'abort_study':
+                self._clear_patrol_state(keep_history=True)
+                self.state = 'arrived'
+                self.room = RETURN_ROOM_NAME
+                self.reason = 'battery_abort_return_study'
+                self.distance_remaining = 0.0
+                return PatrolTickAction(action='none', status_changed=True, reason=self.reason)
+
+            self._patrol_succeeded_count += 1
+            self._patrol_retry_count = 0
             self.state = 'arrived'
-            self.reason = 'ok'
             self.distance_remaining = 0.0
-        elif norm in ('canceled', 'cancelled'):
+            if self.patrol_dwell_sec > 0.0:
+                self._patrol_phase = 'dwelling'
+                self._phase_deadline = self._mono() + self.patrol_dwell_sec
+                self.reason = 'patrol_dwelling'
+                return PatrolTickAction(action='none', status_changed=True, reason='patrol_dwelling')
+            return self._advance_after_room_done(snap)
+
+        if norm in ('canceled', 'cancelled'):
+            # External cancel (e.g. phone E-STOP) cancels the entire patrol cleanly.
+            self._clear_patrol_state(keep_history=True)
             self.state = 'cancelled'
             self.reason = 'cancelled'
             self.distance_remaining = None
-        else:
-            self.state = 'failed'
-            self.reason = f'goal_{norm}' if norm else 'goal_failed'
+            return PatrolTickAction(action='none', status_changed=True, reason='cancelled')
+
+        return self._handle_patrol_leg_failure(f'goal_{norm}' if norm else 'goal_failed', snap)
+
+    def tick(self, safety: SafetySnapshot) -> PatrolTickAction:
+        """Advance patrol timers (battery abort, no-progress stall, dwell, retry wait)."""
+        if not self.patrol_active:
+            return PatrolTickAction()
+
+        now = self._mono()
+
+        # 1. Mid-patrol charging detection -> immediate safe stop
+        if safety.charging is True:
+            had_goal = self.has_active_goal
+            self._seq += 1
+            self._clear_patrol_state(keep_history=True)
+            self.state = 'cancelled'
+            self.reason = 'charging'
             self.distance_remaining = None
-        return True
+            return PatrolTickAction(
+                action='cancel_and_stop',
+                seq=self._seq,
+                cancel_previous=had_goal,
+                publish_zero=True,
+                status_changed=True,
+                reason='charging',
+            )
+
+        # 2. Mid-patrol battery abort (< 25%) -> return to study (or stop if already in study)
+        if (
+            self._patrol_phase != 'abort_study'
+            and not (self._patrol_phase == 'retry_wait' and self.reason == 'battery_abort_return_study')
+            and safety.battery_pct is not None
+            and safety.battery_pct < self.patrol_abort_pct
+        ):
+            return self._trigger_battery_abort(safety)
+
+        # 3. No-progress stall check while navigating a patrol leg
+        if self._patrol_phase in ('navigating', 'abort_study') and self._last_progress_at is not None:
+            if (now - self._last_progress_at) >= self.patrol_no_progress_sec:
+                # Cancel the stalled Nav2 goal and run retry-once / skip-and-continue!
+                self._seq += 1
+                next_act = self._handle_patrol_leg_failure('no_progress', safety)
+                if next_act.action == 'dispatch':
+                    return PatrolTickAction(
+                        action='dispatch',
+                        seq=next_act.seq,
+                        target=next_act.target,
+                        cancel_previous=True,
+                        status_changed=True,
+                        reason=next_act.reason,
+                    )
+                return PatrolTickAction(
+                    action='cancel_goal',
+                    seq=self._seq,
+                    cancel_previous=True,
+                    publish_zero=True,
+                    status_changed=True,
+                    reason=next_act.reason or 'no_progress',
+                )
+
+        # 4. Dwell timer completion -> advance to next room (or complete patrol)
+        if self._patrol_phase == 'dwelling' and self._phase_deadline is not None:
+            if now >= self._phase_deadline:
+                return self._advance_after_room_done(safety)
+            return PatrolTickAction()
+
+        # 5. Retry-wait timer completion -> retry the same room once
+        if self._patrol_phase == 'retry_wait' and self._phase_deadline is not None:
+            if now >= self._phase_deadline:
+                if self.reason == 'battery_abort_return_study':
+                    study_target = self.rooms.get(RETURN_ROOM_NAME)
+                    if study_target is None:
+                        self._clear_patrol_state(keep_history=True)
+                        self.state = 'failed'
+                        self.reason = 'battery_abort_study_failed'
+                        return PatrolTickAction(action='none', status_changed=True, reason=self.reason)
+                    self._seq += 1
+                    self._patrol_phase = 'abort_study'
+                    self._phase_deadline = None
+                    self.state = 'navigating'
+                    self.room = study_target.name
+                    self.reason = 'battery_abort_return_study'
+                    self.distance_remaining = None
+                    self._reset_progress_tracker()
+                    return PatrolTickAction(
+                        action='dispatch',
+                        seq=self._seq,
+                        target=study_target,
+                        cancel_previous=False,
+                        status_changed=True,
+                        reason='battery_abort_return_study',
+                    )
+                retry_room = self.patrol_rooms[self._patrol_idx]
+                retry_target = self.rooms[retry_room]
+                return self._start_patrol_leg(retry_target, reason='patrol_retry', cancel_previous=False)
+
+        return PatrolTickAction()
 
     def build_status_payload(self, safety: SafetySnapshot) -> dict[str, Any]:
         allowed, _ = check_charging_safety(
@@ -311,6 +813,7 @@ class RumiRoomNavGuardState:
             status_stale_sec=self.status_stale_sec,
         )
         return {
+            # Step 1 fields (backward compatible)
             'state': self.state,
             'room': self.room,
             'reason': self.reason,
@@ -321,6 +824,12 @@ class RumiRoomNavGuardState:
             'drive_allowed': allowed,
             'available_rooms': sorted(self.rooms.keys()),
             'timestamp': round(float(self._clock()), 3),
+            # Step 2 patrol fields
+            'patrol_active': self.patrol_active,
+            'patrol_rooms': list(self.patrol_rooms),
+            'patrol_index': self.patrol_index_str,
+            'skipped_rooms': list(self.skipped_rooms),
+            'dwell_remaining_sec': self.dwell_remaining_sec(),
         }
 
 
@@ -342,12 +851,22 @@ def main(args=None) -> None:
             self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
             self.declare_parameter('status_stale_sec', DEFAULT_STATUS_STALE_SEC)
             self.declare_parameter('status_heartbeat_sec', DEFAULT_STATUS_HEARTBEAT_SEC)
+            self.declare_parameter('patrol_dwell_sec', DEFAULT_PATROL_DWELL_SEC)
+            self.declare_parameter('patrol_retry_wait_sec', DEFAULT_PATROL_RETRY_WAIT_SEC)
+            self.declare_parameter('patrol_no_progress_sec', DEFAULT_PATROL_NO_PROGRESS_SEC)
+            self.declare_parameter('patrol_min_start_pct', DEFAULT_PATROL_MIN_START_PCT)
+            self.declare_parameter('patrol_abort_pct', DEFAULT_PATROL_ABORT_PCT)
 
             rooms_yaml = str(self.get_parameter('rooms_yaml').value)
             self.api_status_url = str(self.get_parameter('api_status_url').value).strip()
             self.battery_stale_sec = float(self.get_parameter('battery_stale_sec').value)
             self.status_stale_sec = float(self.get_parameter('status_stale_sec').value)
             heartbeat_sec = max(0.5, float(self.get_parameter('status_heartbeat_sec').value))
+            patrol_dwell_sec = float(self.get_parameter('patrol_dwell_sec').value)
+            patrol_retry_wait_sec = float(self.get_parameter('patrol_retry_wait_sec').value)
+            patrol_no_progress_sec = float(self.get_parameter('patrol_no_progress_sec').value)
+            patrol_min_start_pct = int(self.get_parameter('patrol_min_start_pct').value)
+            patrol_abort_pct = int(self.get_parameter('patrol_abort_pct').value)
 
             _, rooms, aliases = load_rooms_config(rooms_yaml)
             self.state = RumiRoomNavGuardState(
@@ -355,6 +874,13 @@ def main(args=None) -> None:
                 aliases=aliases,
                 battery_stale_sec=self.battery_stale_sec,
                 status_stale_sec=self.status_stale_sec,
+                patrol_dwell_sec=patrol_dwell_sec,
+                patrol_retry_wait_sec=patrol_retry_wait_sec,
+                patrol_no_progress_sec=patrol_no_progress_sec,
+                patrol_min_start_pct=patrol_min_start_pct,
+                patrol_abort_pct=patrol_abort_pct,
+                clock=time.time,
+                mono_clock=time.monotonic,
             )
 
             self._lock = threading.RLock()
@@ -371,6 +897,7 @@ def main(args=None) -> None:
             self._api_batt_mv: int | None = None
             self._api_batt_pct: int | None = None
             self._api_batt_stale: bool = True
+            self._api_current_room: str | None = None
             self._api_updated_at: float = 0.0
 
             status_qos = QoSProfile(
@@ -383,6 +910,7 @@ def main(args=None) -> None:
             self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
 
             self.create_subscription(String, GO_ROOM_TOPIC, self._on_go_room, 10)
+            self.create_subscription(String, PATROL_TOPIC, self._on_patrol, 10)
             self.create_subscription(String, STOP_TOPIC, self._on_stop, 10)
             self.create_subscription(UInt16, '/ros_robot_controller/battery', self._on_battery, 10)
 
@@ -391,8 +919,9 @@ def main(args=None) -> None:
             self._publish_status()
 
             self.get_logger().info(
-                f'rumi_room_nav_guard active ({GO_ROOM_TOPIC}, {STOP_TOPIC} -> {NAV_STATUS_TOPIC}, '
-                f'{len(rooms)} rooms loaded: {sorted(rooms.keys())})'
+                f'rumi_room_nav_guard active ({GO_ROOM_TOPIC}, {PATROL_TOPIC}, {STOP_TOPIC} -> {NAV_STATUS_TOPIC}, '
+                f'{len(rooms)} rooms, dwell={patrol_dwell_sec:.0f}s, retry_wait={patrol_retry_wait_sec:.0f}s, '
+                f'batt_guard={patrol_min_start_pct}%/{patrol_abort_pct}%)'
             )
 
         def _on_battery(self, msg: UInt16) -> None:
@@ -419,9 +948,10 @@ def main(args=None) -> None:
                     pct = data.get('battery_pct')
                     self._api_batt_pct = int(pct) if isinstance(pct, (int, float)) else None
                     self._api_batt_stale = bool(data.get('battery_stale', True))
+                    rm = data.get('room')
+                    self._api_current_room = str(rm).strip().lower() if isinstance(rm, str) and rm.strip() else None
                     self._api_updated_at = now
             except Exception:
-                # Fail-closed: leave _api_updated_at stale so check_charging_safety denies movement.
                 pass
 
         def _current_safety_snapshot(self) -> SafetySnapshot:
@@ -430,8 +960,6 @@ def main(args=None) -> None:
                 status_known = self._api_updated_at > 0.0 and self._api_online
                 status_age = (now - self._api_updated_at) if self._api_updated_at > 0.0 else None
 
-                # Prefer freshest voltage between direct ROS topic and /api/status,
-                # and conservatively take the higher voltage if both are fresh (CV rail safety).
                 ros_fresh = (
                     self._ros_batt_mv is not None
                     and self._ros_batt_updated_at > 0.0
@@ -452,8 +980,6 @@ def main(args=None) -> None:
                     batt_mv = None
                     batt_age = None
 
-                # Fail-closed: battery is stale unless BOTH API and direct ROS topic agree it's fresh
-                # (or API is fresh when ROS topic hasn't published yet? Require direct topic too once running).
                 batt_stale = bool(self._api_batt_stale or not ros_fresh)
 
                 return SafetySnapshot(
@@ -464,6 +990,7 @@ def main(args=None) -> None:
                     battery_stale=batt_stale,
                     battery_age_sec=batt_age,
                     status_age_sec=status_age,
+                    current_room=self._api_current_room,
                 )
 
         def _publish_status(self) -> None:
@@ -474,10 +1001,6 @@ def main(args=None) -> None:
             msg.data = json.dumps(payload, separators=(',', ':'))
             self.status_pub.publish(msg)
 
-        def _on_heartbeat(self) -> None:
-            self._refresh_api_status(timeout_sec=0.5)
-            self._publish_status()
-
         def _cancel_active_goal_locked(self) -> None:
             if self._active_goal_handle is not None:
                 try:
@@ -486,35 +1009,14 @@ def main(args=None) -> None:
                     pass
                 self._active_goal_handle = None
 
-        def _on_go_room(self, msg: String) -> None:
-            room_raw = msg.data
-            # Always pull a fresh charging/battery snapshot right before allowing motion.
-            self._refresh_api_status(timeout_sec=0.8)
-            safety = self._current_safety_snapshot()
-
-            with self._lock:
-                decision = self.state.request_room(room_raw, safety)
-                if not decision.accepted or decision.target is None:
-                    self.get_logger().warning(
-                        f"Rejected {GO_ROOM_TOPIC}='{room_raw}' (reason={decision.reason})"
-                    )
-                    self._publish_status()
-                    return
-
-                if decision.cancel_previous:
-                    self.get_logger().info(
-                        f"Replacing active goal with '{decision.target.name}' [seq={decision.seq}]"
-                    )
-                    self._cancel_active_goal_locked()
-
-                seq = decision.seq
-                target = decision.target
-
+        def _dispatch_nav2_goal(self, target: RoomTarget, seq: int) -> None:
             if not self.nav_client.server_is_ready():
                 if not self.nav_client.wait_for_server(timeout_sec=1.5):
                     self.get_logger().error('Nav2 /navigate_to_pose action server not ready')
+                    safety = self._current_safety_snapshot()
                     with self._lock:
-                        self.state.on_nav2_unavailable(seq)
+                        act = self.state.on_nav2_unavailable(seq, safety)
+                    self._execute_patrol_action(act)
                     self._publish_status()
                     return
 
@@ -541,15 +1043,86 @@ def main(args=None) -> None:
                 lambda fut, r=target.name, s=seq: self._on_goal_response(fut, r, s)
             )
 
+        def _execute_patrol_action(self, act: PatrolTickAction) -> None:
+            if act.cancel_previous or act.action in ('cancel_and_stop', 'cancel_goal'):
+                with self._lock:
+                    self._cancel_active_goal_locked()
+            if act.publish_zero:
+                self.cmd_vel_pub.publish(Twist())
+            if act.action == 'dispatch' and act.target is not None:
+                self._dispatch_nav2_goal(act.target, act.seq)
+            elif act.status_changed:
+                self._publish_status()
+
+        def _on_heartbeat(self) -> None:
+            self._refresh_api_status(timeout_sec=0.5)
+            safety = self._current_safety_snapshot()
+            with self._lock:
+                act = self.state.tick(safety)
+            self._execute_patrol_action(act)
+            if act.action == 'none' and not act.status_changed:
+                self._publish_status()
+
+        def _on_go_room(self, msg: String) -> None:
+            room_raw = msg.data
+            self._refresh_api_status(timeout_sec=0.8)
+            safety = self._current_safety_snapshot()
+
+            with self._lock:
+                decision = self.state.request_room(room_raw, safety)
+                if not decision.accepted or decision.target is None:
+                    self.get_logger().warning(
+                        f"Rejected {GO_ROOM_TOPIC}='{room_raw}' (reason={decision.reason})"
+                    )
+                    self._publish_status()
+                    return
+
+                if decision.cancel_previous:
+                    self.get_logger().info(
+                        f"Replacing active goal/patrol with '{decision.target.name}' [seq={decision.seq}]"
+                    )
+                    self._cancel_active_goal_locked()
+
+                seq = decision.seq
+                target = decision.target
+
+            self._dispatch_nav2_goal(target, seq)
+
+        def _on_patrol(self, msg: String) -> None:
+            spec_raw = msg.data
+            self._refresh_api_status(timeout_sec=0.8)
+            safety = self._current_safety_snapshot()
+
+            with self._lock:
+                decision = self.state.request_patrol(spec_raw, safety)
+                if not decision.accepted or decision.target is None:
+                    self.get_logger().warning(
+                        f"Rejected {PATROL_TOPIC}='{spec_raw}' (reason={decision.reason})"
+                    )
+                    self._publish_status()
+                    return
+
+                if decision.cancel_previous:
+                    self._cancel_active_goal_locked()
+
+                seq = decision.seq
+                target = decision.target
+                rooms_list = list(self.state.patrol_rooms)
+
+            self.get_logger().info(
+                f"Starting Rumi patrol {rooms_list} (first='{target.name}', seq={seq})"
+            )
+            self._dispatch_nav2_goal(target, seq)
+
         def _on_stop(self, _msg: String) -> None:
             with self._lock:
                 decision = self.state.request_stop()
                 self._cancel_active_goal_locked()
             if decision.publish_zero:
-                zero = Twist()
-                self.cmd_vel_pub.publish(zero)
+                self.cmd_vel_pub.publish(Twist())
             self.get_logger().warning(
-                f"Received {STOP_TOPIC} (had_active_goal={decision.had_active_goal}, reason={decision.reason})"
+                f"Received {STOP_TOPIC} (had_active_goal={decision.had_active_goal}, "
+                f"had_active_patrol={decision.had_active_patrol}, reason={decision.reason})"
             )
             self._publish_status()
 
@@ -558,11 +1131,13 @@ def main(args=None) -> None:
                 goal_handle = future.result()
             except Exception as exc:
                 self.get_logger().error(f"Rumi goal dispatch error for '{room_name}': {exc}")
+                safety = self._current_safety_snapshot()
                 with self._lock:
-                    if self.state.on_goal_rejected(seq):
-                        self._publish_status()
+                    act = self.state.on_goal_rejected(seq, safety)
+                self._execute_patrol_action(act)
                 return
 
+            rejected_act: PatrolTickAction | None = None
             with self._lock:
                 if seq != self.state.seq:
                     if goal_handle and goal_handle.accepted:
@@ -573,10 +1148,14 @@ def main(args=None) -> None:
                     return
                 if not goal_handle or not goal_handle.accepted:
                     self.get_logger().warning(f"Nav2 rejected Rumi goal for '{room_name}'")
-                    if self.state.on_goal_rejected(seq):
-                        self._publish_status()
-                    return
-                self._active_goal_handle = goal_handle
+                    safety = self._current_safety_snapshot()
+                    rejected_act = self.state.on_goal_rejected(seq, safety)
+                else:
+                    self._active_goal_handle = goal_handle
+
+            if rejected_act is not None:
+                self._execute_patrol_action(rejected_act)
+                return
 
             result_future = goal_handle.get_result_async()
             result_future.add_done_callback(
@@ -611,14 +1190,15 @@ def main(args=None) -> None:
             else:
                 outcome = 'failed'
 
+            safety = self._current_safety_snapshot()
             with self._lock:
                 if seq != self.state.seq:
                     return
                 self._active_goal_handle = None
-                self.state.on_result(seq, outcome)
+                act = self.state.on_result(seq, outcome, safety)
 
             self.get_logger().info(f"Rumi goal '{room_name}' finished: {outcome}")
-            self._publish_status()
+            self._execute_patrol_action(act)
 
     rclpy.init(args=args)
     node = RumiRoomNavGuardNode()

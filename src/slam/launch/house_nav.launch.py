@@ -31,6 +31,7 @@ RUMI_CMD_VEL_TOPIC = '/rumi/cmd_vel'
 RUMI_DRIVING_TOPICS = (
     '/rumi/cmd_vel',
     '/rumi/go_room',
+    '/rumi/patrol',
     '/rumi/stop',
     '/rumi/nav_status',
 )
@@ -62,6 +63,7 @@ def launch_setup(context):
     rosbridge_address = LaunchConfiguration('rosbridge_address', default='').perform(context)
     enable_rumi_driving = LaunchConfiguration('enable_rumi_driving', default='false').perform(context)
     rumi_driving_enabled = enable_rumi_driving.lower() == 'true'
+    patrol_dwell_sec = float(LaunchConfiguration('patrol_dwell_sec', default='20.0').perform(context))
     use_joy = LaunchConfiguration('use_joy', default='false').perform(context)
     sim = LaunchConfiguration('sim', default='false').perform(context)
     master_name = LaunchConfiguration('master_name', default=os.environ.get('MASTER', '/')).perform(context)
@@ -289,7 +291,12 @@ def launch_setup(context):
                 'api_status_url': f'http://127.0.0.1:{api_port}/api/status',
                 'battery_stale_sec': 15.0,
                 'status_stale_sec': 15.0,
-                'status_heartbeat_sec': 2.0,
+                'status_heartbeat_sec': 1.0,
+                'patrol_dwell_sec': patrol_dwell_sec,
+                'patrol_retry_wait_sec': 30.0,
+                'patrol_no_progress_sec': 30.0,
+                'patrol_min_start_pct': 35,
+                'patrol_abort_pct': 25,
             }],
         )
         group_actions.append(TimerAction(period=4.5, actions=[rumi_guard_node]))
@@ -379,6 +386,7 @@ def launch_setup(context):
         DeclareLaunchArgument('rosbridge_port', default_value='9090'),
         DeclareLaunchArgument('rosbridge_address', default_value=''),
         DeclareLaunchArgument('enable_rumi_driving', default_value='false'),
+        DeclareLaunchArgument('patrol_dwell_sec', default_value='20.0'),
         DeclareLaunchArgument('use_joy', default_value='false'),
         DeclareLaunchArgument('sim', default_value='false'),
         DeclareLaunchArgument('master_name', default_value=master_name),
