@@ -228,6 +228,7 @@ class RumiRoomNavGuardState:
         self._phase_deadline: float | None = None
         self._leg_started_at: float | None = None
         self._best_distance: float | None = None
+        self._last_progress_xy: tuple[float, float] | None = None
         self._last_progress_at: float | None = None
 
     @property
@@ -302,6 +303,7 @@ class RumiRoomNavGuardState:
         self._phase_deadline = None
         self._leg_started_at = None
         self._best_distance = None
+        self._last_progress_xy = None
         self._last_progress_at = None
         if not keep_history:
             self.patrol_rooms = []
@@ -313,6 +315,7 @@ class RumiRoomNavGuardState:
         now = self._mono()
         self._leg_started_at = now
         self._best_distance = None
+        self._last_progress_xy = None
         self._last_progress_at = now
 
     def _start_patrol_leg(self, target: RoomTarget, *, reason: str, cancel_previous: bool) -> PatrolTickAction:
@@ -646,16 +649,36 @@ class RumiRoomNavGuardState:
         self.distance_remaining = None
         return PatrolTickAction(action='none', status_changed=True, reason='goal_rejected')
 
-    def on_feedback(self, seq: int, distance_remaining: float | None) -> bool:
+    def on_feedback(
+        self,
+        seq: int,
+        distance_remaining: float | None,
+        pose_xy: tuple[float, float] | None = None,
+    ) -> bool:
         if seq != self._seq or self.state != 'navigating':
             return False
+        now = self._mono()
         if distance_remaining is not None and math.isfinite(distance_remaining):
             d = float(distance_remaining)
             self.distance_remaining = round(d, 3)
-            if self.patrol_active and self._patrol_phase in ('navigating', 'abort_study'):
+            # Ignore non-positive distance_remaining (Nav2 Humble sends 0.0 before first path computes).
+            if self.patrol_active and self._patrol_phase in ('navigating', 'abort_study') and d > 0.0:
                 if self._best_distance is None or (self._best_distance - d) >= self.patrol_progress_min_m:
                     self._best_distance = d
-                    self._last_progress_at = self._mono()
+                    self._last_progress_at = now
+        if (
+            self.patrol_active
+            and self._patrol_phase in ('navigating', 'abort_study')
+            and pose_xy is not None
+            and math.isfinite(pose_xy[0])
+            and math.isfinite(pose_xy[1])
+        ):
+            px, py = float(pose_xy[0]), float(pose_xy[1])
+            if self._last_progress_xy is None:
+                self._last_progress_xy = (px, py)
+            elif math.hypot(px - self._last_progress_xy[0], py - self._last_progress_xy[1]) >= self.patrol_progress_min_m:
+                self._last_progress_xy = (px, py)
+                self._last_progress_at = now
         return True
 
     def on_result(self, seq: int, outcome: str, safety: SafetySnapshot | None = None) -> PatrolTickAction:
@@ -1001,13 +1024,60 @@ def main(args=None) -> None:
             msg.data = json.dumps(payload, separators=(',', ':'))
             self.status_pub.publish(msg)
 
-        def _cancel_active_goal_locked(self) -> None:
+        def _cancel_active_goal_locked(self) -> Any:
+            cancel_future = None
             if self._active_goal_handle is not None:
                 try:
-                    self._active_goal_handle.cancel_goal_async()
+                    cancel_future = self._active_goal_handle.cancel_goal_async()
                 except Exception:
-                    pass
+                    cancel_future = None
                 self._active_goal_handle = None
+            return cancel_future
+
+        def _dispatch_after_cancel(
+            self,
+            cancel_future: Any,
+            target: RoomTarget,
+            seq: int,
+            settle_sec: float = 0.12,
+            max_wait_sec: float = 0.5,
+        ) -> None:
+            """Wait non-blockingly for Nav2 cancel completion (+ brief settle) before sending next goal."""
+            if cancel_future is None:
+                self._dispatch_nav2_goal(target, seq)
+                return
+
+            fired = [False]
+            timers: list[Any] = []
+
+            def _do_dispatch() -> None:
+                with self._lock:
+                    if fired[0]:
+                        return
+                    fired[0] = True
+                    for t in timers:
+                        try:
+                            t.cancel()
+                            self.destroy_timer(t)
+                        except Exception:
+                            pass
+                    if seq != self.state.seq:
+                        return
+                self._dispatch_nav2_goal(target, seq)
+
+            def _on_cancel_done(_fut: Any) -> None:
+                # Brief settle lets bt_navigator finish halting follow_path before accepting next goal.
+                settle_timer = self.create_timer(settle_sec, _do_dispatch)
+                with self._lock:
+                    timers.append(settle_timer)
+
+            fallback_timer = self.create_timer(max_wait_sec, _do_dispatch)
+            with self._lock:
+                timers.append(fallback_timer)
+            try:
+                cancel_future.add_done_callback(_on_cancel_done)
+            except Exception:
+                pass
 
         def _dispatch_nav2_goal(self, target: RoomTarget, seq: int) -> None:
             if not self.nav_client.server_is_ready():
@@ -1044,13 +1114,14 @@ def main(args=None) -> None:
             )
 
         def _execute_patrol_action(self, act: PatrolTickAction) -> None:
+            cancel_future = None
             if act.cancel_previous or act.action in ('cancel_and_stop', 'cancel_goal'):
                 with self._lock:
-                    self._cancel_active_goal_locked()
+                    cancel_future = self._cancel_active_goal_locked()
             if act.publish_zero:
                 self.cmd_vel_pub.publish(Twist())
             if act.action == 'dispatch' and act.target is not None:
-                self._dispatch_nav2_goal(act.target, act.seq)
+                self._dispatch_after_cancel(cancel_future, act.target, act.seq)
             elif act.status_changed:
                 self._publish_status()
 
@@ -1077,16 +1148,17 @@ def main(args=None) -> None:
                     self._publish_status()
                     return
 
+                cancel_future = None
                 if decision.cancel_previous:
                     self.get_logger().info(
                         f"Replacing active goal/patrol with '{decision.target.name}' [seq={decision.seq}]"
                     )
-                    self._cancel_active_goal_locked()
+                    cancel_future = self._cancel_active_goal_locked()
 
                 seq = decision.seq
                 target = decision.target
 
-            self._dispatch_nav2_goal(target, seq)
+            self._dispatch_after_cancel(cancel_future, target, seq)
 
         def _on_patrol(self, msg: String) -> None:
             spec_raw = msg.data
@@ -1102,8 +1174,9 @@ def main(args=None) -> None:
                     self._publish_status()
                     return
 
+                cancel_future = None
                 if decision.cancel_previous:
-                    self._cancel_active_goal_locked()
+                    cancel_future = self._cancel_active_goal_locked()
 
                 seq = decision.seq
                 target = decision.target
@@ -1112,7 +1185,7 @@ def main(args=None) -> None:
             self.get_logger().info(
                 f"Starting Rumi patrol {rooms_list} (first='{target.name}', seq={seq})"
             )
-            self._dispatch_nav2_goal(target, seq)
+            self._dispatch_after_cancel(cancel_future, target, seq)
 
         def _on_stop(self, _msg: String) -> None:
             with self._lock:
@@ -1163,11 +1236,18 @@ def main(args=None) -> None:
             )
 
         def _on_nav_feedback(self, feedback_msg: Any, seq: int) -> None:
-            dist = getattr(feedback_msg.feedback, 'distance_remaining', None)
+            fb = feedback_msg.feedback
+            dist = getattr(fb, 'distance_remaining', None)
+            pose_xy: tuple[float, float] | None = None
+            cur_pose = getattr(fb, 'current_pose', None)
+            if cur_pose is not None:
+                pos = getattr(getattr(cur_pose, 'pose', None), 'position', None)
+                if pos is not None:
+                    pose_xy = (float(pos.x), float(pos.y))
             now = time.monotonic()
             should_pub = False
             with self._lock:
-                if self.state.on_feedback(seq, dist):
+                if self.state.on_feedback(seq, dist, pose_xy=pose_xy):
                     if (now - self._last_feedback_pub_at) >= 1.0:
                         self._last_feedback_pub_at = now
                         should_pub = True

@@ -508,6 +508,48 @@ class RumiPatrolTests(unittest.TestCase):
         self.assertEqual(self.guard.skipped_rooms, [])
         self.assertEqual(self.guard.reason, 'patrol_complete')
 
+    def test_patrol_zero_initial_distance_does_not_false_trip_no_progress(self):
+        """Regression: Nav2 Humble emits distance_remaining=0.0 before first path computes."""
+        safe = _safe_snapshot(pct=75, current_room='study')
+        dec = self.nav.send_patrol('kitchen,study', safe)
+
+        # First feedback frames have distance_remaining=0.0 (or negative) before path computed
+        self.guard.on_feedback(dec.seq, 0.0, pose_xy=(2.0, 0.6))
+        self.guard.on_feedback(dec.seq, -0.5, pose_xy=(2.0, 0.6))
+        self.nav.tick_for(10.0, safe)
+
+        # Real decreasing distance arrives and keeps progressing past 45s (> 30s timeout)
+        for step_idx, dist in enumerate((4.5, 4.1, 3.6, 3.1, 2.5, 1.9, 1.2, 0.6)):
+            self.guard.on_feedback(dec.seq, dist)
+            self.nav.tick_for(5.0, safe)
+
+        # Must NEVER have false-tripped no_progress!
+        self.assertEqual(self.nav.cancelled, [])
+        self.assertEqual(self.guard.state, 'navigating')
+        self.assertEqual(self.guard.room, 'kitchen')
+
+    def test_patrol_xy_pose_movement_resets_no_progress_even_when_distance_flat(self):
+        """Regression: moving >=0.15m in XY (e.g. detouring) prevents false no_progress cancel."""
+        safe = _safe_snapshot(pct=75, current_room='study')
+        dec = self.nav.send_patrol('hallway,study', safe)
+
+        # Even if distance_remaining stays stuck at 0.0 or rises during detour, XY motion keeps alive
+        x = 1.40
+        for _ in range(8):
+            self.guard.on_feedback(dec.seq, 0.0, pose_xy=(x, -0.15))
+            self.nav.tick_for(5.0, safe)
+            x -= 0.20  # 0.20m >= 0.15m per 5s (40s total > 30s timeout)
+
+        self.assertEqual(self.nav.cancelled, [])
+        self.assertEqual(self.guard.state, 'navigating')
+
+        # Now actually stall in place for 30s -> MUST trip no_progress and cancel!
+        for _ in range(6):
+            self.guard.on_feedback(dec.seq, 0.0, pose_xy=(x + 0.02, -0.15))
+            self.nav.tick_for(5.0, safe)
+        self.assertIn(dec.seq, self.nav.cancelled)
+        self.assertIn('patrol_retry_wait:no_progress', self.guard.reason)
+
 
 if __name__ == '__main__':
     unittest.main()
