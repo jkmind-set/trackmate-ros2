@@ -262,7 +262,10 @@ class HouseNavLaunchRumiFlagTests(unittest.TestCase):
             for node in tree.body:
                 if isinstance(node, ast.Assign):
                     names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-                    if any(n in ('ROSBRIDGE_TELEMETRY_TOPICS', 'RUMI_CMD_VEL_TOPIC') for n in names):
+                    if any(
+                        n in ('ROSBRIDGE_TELEMETRY_TOPICS', 'RUMI_CMD_VEL_TOPIC', 'RUMI_DRIVING_TOPICS')
+                        for n in names
+                    ):
                         exec(compile(ast.Module(body=[node], type_ignores=[]), LAUNCH_FILE, 'exec'), ns)
                 elif isinstance(node, ast.FunctionDef) and node.name == 'build_rosbridge_topics_glob':
                     exec(compile(ast.Module(body=[node], type_ignores=[]), LAUNCH_FILE, 'exec'), ns)
@@ -271,7 +274,8 @@ class HouseNavLaunchRumiFlagTests(unittest.TestCase):
             build_glob = mod.build_rosbridge_topics_glob
 
         disabled_topics = ast.literal_eval(build_glob(False))
-        self.assertNotIn('/rumi/cmd_vel', disabled_topics)
+        for rumi_topic in ('/rumi/cmd_vel', '/rumi/go_room', '/rumi/stop', '/rumi/nav_status'):
+            self.assertNotIn(rumi_topic, disabled_topics)
         self.assertNotIn('/cmd_vel', disabled_topics)
         self.assertNotIn('cmd_vel', disabled_topics)
         self.assertNotIn('/controller/cmd_vel', disabled_topics)
@@ -279,8 +283,9 @@ class HouseNavLaunchRumiFlagTests(unittest.TestCase):
         self.assertEqual(len(disabled_topics), 9)
 
         enabled_topics = ast.literal_eval(build_glob(True))
-        self.assertIn('/rumi/cmd_vel', enabled_topics)
-        self.assertEqual(len(enabled_topics), 10)
+        for rumi_topic in ('/rumi/cmd_vel', '/rumi/go_room', '/rumi/stop', '/rumi/nav_status'):
+            self.assertIn(rumi_topic, enabled_topics)
+        self.assertEqual(len(enabled_topics), 13)
         for blocked in ('/cmd_vel', 'cmd_vel', '/controller/cmd_vel', '/app/cmd_vel', '/ros_robot_controller/set_motor'):
             self.assertNotIn(blocked, enabled_topics)
 
@@ -288,21 +293,23 @@ class HouseNavLaunchRumiFlagTests(unittest.TestCase):
         if ros_launch_available:
             from launch import LaunchContext
 
-            # Case 1: default (enable_rumi_driving=false) -> no rumi_cmd_vel_guard node, no /rumi/cmd_vel
+            # Case 1: default (enable_rumi_driving=false) -> no Rumi guard nodes, no /rumi/*
             ctx_off = LaunchContext()
             actions_off = mod.launch_setup(ctx_off)
             nodes_off = _collect_nodes_and_params(actions_off)
             execs_off = [getattr(n, '_Node__node_executable', '') for n in nodes_off]
             self.assertNotIn('rumi_cmd_vel_guard', execs_off)
+            self.assertNotIn('rumi_room_nav_guard', execs_off)
             self.assertIn('cmd_vel_watchdog', execs_off)
 
-            # Case 2: enable_rumi_driving=true -> rumi_cmd_vel_guard IS launched
+            # Case 2: enable_rumi_driving=true -> both Rumi guard nodes launch
             ctx_on = LaunchContext()
             ctx_on.launch_configurations['enable_rumi_driving'] = 'true'
             actions_on = mod.launch_setup(ctx_on)
             nodes_on = _collect_nodes_and_params(actions_on)
             execs_on = [getattr(n, '_Node__node_executable', '') for n in nodes_on]
             self.assertIn('rumi_cmd_vel_guard', execs_on)
+            self.assertIn('rumi_room_nav_guard', execs_on)
             self.assertIn('cmd_vel_watchdog', execs_on)
 
 

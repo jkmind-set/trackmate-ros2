@@ -28,13 +28,19 @@ ROSBRIDGE_TELEMETRY_TOPICS = (
     '/tf_static',
 )
 RUMI_CMD_VEL_TOPIC = '/rumi/cmd_vel'
+RUMI_DRIVING_TOPICS = (
+    '/rumi/cmd_vel',
+    '/rumi/go_room',
+    '/rumi/stop',
+    '/rumi/nav_status',
+)
 
 
 def build_rosbridge_topics_glob(enable_rumi_driving: bool) -> str:
     """Return rosbridge topics_glob string (telemetry-only unless Rumi driving is enabled)."""
     topics = list(ROSBRIDGE_TELEMETRY_TOPICS)
     if enable_rumi_driving:
-        topics.append(RUMI_CMD_VEL_TOPIC)
+        topics.extend(RUMI_DRIVING_TOPICS)
     return '[' + ', '.join(f"'{t}'" for t in topics) + ']'
 
 
@@ -273,7 +279,21 @@ def launch_setup(context):
                 'zero_burst_count': 2,
             }],
         )
+        rumi_room_nav_node = Node(
+            package='slam',
+            executable='rumi_room_nav_guard',
+            name='rumi_room_nav_guard',
+            output='screen',
+            parameters=[{
+                'rooms_yaml': rooms_yaml,
+                'api_status_url': f'http://127.0.0.1:{api_port}/api/status',
+                'battery_stale_sec': 15.0,
+                'status_stale_sec': 15.0,
+                'status_heartbeat_sec': 2.0,
+            }],
+        )
         group_actions.append(TimerAction(period=4.5, actions=[rumi_guard_node]))
+        group_actions.append(TimerAction(period=9.5, actions=[rumi_room_nav_node]))
 
     if enable_camera_stream.lower() == 'true':
         video_server_node = Node(
