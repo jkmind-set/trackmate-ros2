@@ -16,6 +16,27 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import LoadComposableNodes, Node, PushRosNamespace
 from launch_ros.descriptions import ComposableNode
 
+ROSBRIDGE_TELEMETRY_TOPICS = (
+    '/ros_robot_controller/battery',
+    '/scan_raw',
+    '/odom',
+    '/odom_raw',
+    '/amcl_pose',
+    '/imu',
+    '/map',
+    '/tf',
+    '/tf_static',
+)
+RUMI_CMD_VEL_TOPIC = '/rumi/cmd_vel'
+
+
+def build_rosbridge_topics_glob(enable_rumi_driving: bool) -> str:
+    """Return rosbridge topics_glob string (telemetry-only unless Rumi driving is enabled)."""
+    topics = list(ROSBRIDGE_TELEMETRY_TOPICS)
+    if enable_rumi_driving:
+        topics.append(RUMI_CMD_VEL_TOPIC)
+    return '[' + ', '.join(f"'{t}'" for t in topics) + ']'
+
 
 def launch_setup(context):
     compiled = os.environ.get('need_compile', 'False')
@@ -33,6 +54,8 @@ def launch_setup(context):
     enable_rosbridge = LaunchConfiguration('enable_rosbridge', default='true').perform(context)
     rosbridge_port = int(LaunchConfiguration('rosbridge_port', default='9090').perform(context))
     rosbridge_address = LaunchConfiguration('rosbridge_address', default='').perform(context)
+    enable_rumi_driving = LaunchConfiguration('enable_rumi_driving', default='false').perform(context)
+    rumi_driving_enabled = enable_rumi_driving.lower() == 'true'
     use_joy = LaunchConfiguration('use_joy', default='false').perform(context)
     sim = LaunchConfiguration('sim', default='false').perform(context)
     master_name = LaunchConfiguration('master_name', default=os.environ.get('MASTER', '/')).perform(context)
@@ -235,6 +258,23 @@ def launch_setup(context):
         TimerAction(period=13.0, actions=[navigation_nodes]),
     ]
 
+    if rumi_driving_enabled:
+        rumi_guard_node = Node(
+            package='slam',
+            executable='rumi_cmd_vel_guard',
+            name='rumi_cmd_vel_guard',
+            output='screen',
+            parameters=[{
+                'max_linear_x': 0.15,
+                'max_angular_z': 0.40,
+                'timeout_sec': cmd_vel_timeout,
+                'max_rate_hz': 10.0,
+                'check_hz': 20.0,
+                'zero_burst_count': 2,
+            }],
+        )
+        group_actions.append(TimerAction(period=4.5, actions=[rumi_guard_node]))
+
     if enable_camera_stream.lower() == 'true':
         video_server_node = Node(
             package='web_video_server',
@@ -250,13 +290,10 @@ def launch_setup(context):
         group_actions.append(TimerAction(period=8.0, actions=[video_server_node]))
 
     if enable_rosbridge.lower() == 'true':
-        # Stage 2 read-only telemetry allowlist: battery, LiDAR, odometry, pose, IMU, map, TF.
-        # Motor/velocity topics (/cmd_vel, /controller/cmd_vel, /ros_robot_controller/set_motor)
-        # and robot control services stay blocked on unauthenticated rosbridge until clamped cmd_vel.
-        rosbridge_topics_glob = (
-            "['/ros_robot_controller/battery', '/scan_raw', '/odom', '/odom_raw', "
-            "'/amcl_pose', '/imu', '/map', '/tf', '/tf_static']"
-        )
+        # Stage 2 telemetry allowlist (plus /rumi/cmd_vel ONLY when enable_rumi_driving:=true).
+        # Raw velocity paths (/cmd_vel, /controller/cmd_vel, /app/cmd_vel, /ros_robot_controller/set_motor),
+        # robot control services, and params stay blocked exactly as in f68d62f.
+        rosbridge_topics_glob = build_rosbridge_topics_glob(rumi_driving_enabled)
         rosbridge_services_glob = "['/rosapi/*']"
         rosbridge_params_glob = "['/__none__']"
 
@@ -321,6 +358,7 @@ def launch_setup(context):
         DeclareLaunchArgument('enable_rosbridge', default_value='true'),
         DeclareLaunchArgument('rosbridge_port', default_value='9090'),
         DeclareLaunchArgument('rosbridge_address', default_value=''),
+        DeclareLaunchArgument('enable_rumi_driving', default_value='false'),
         DeclareLaunchArgument('use_joy', default_value='false'),
         DeclareLaunchArgument('sim', default_value='false'),
         DeclareLaunchArgument('master_name', default_value=master_name),
