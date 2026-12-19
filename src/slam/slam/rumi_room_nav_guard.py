@@ -1,19 +1,27 @@
-"""Scoped, fail-closed Nav2 room-goal & patrol proxy for Rumi embodiment (Steps 1–2).
+"""Scoped, fail-closed Nav2 room-goal, patrol & look-around proxy for Rumi (Steps 1–3).
 
 Topics (exposed over rosbridge ONLY when `enable_rumi_driving:=true`):
   - Input  `/rumi/go_room`    (`std_msgs/String`): single room validated against `house_rooms.yaml`
   - Input  `/rumi/patrol`     (`std_msgs/String`): comma-separated rooms or `"all"`
-  - Input  `/rumi/stop`       (`std_msgs/String`): cancel active goal/patrol and zero `cmd_vel`
-  - Output `/rumi/nav_status` (`std_msgs/String`): JSON status (Step 1 fields + Step 2 patrol fields)
+  - Input  `/rumi/stop`       (`std_msgs/String`): cancel active goal/patrol/look-around and zero velocity
+  - Output `/rumi/nav_status` (`std_msgs/String`): JSON status (Steps 1–3, backward compatible)
+
+Step 3 Look-Around:
+  - On patrol arrival, executes a stepped 360° scan (default 4 × 90° headings with
+    4 s stationary settle per stop for clean `:8080` snapshots, synced via
+    `lookaround.snapshot_ready` + `lookaround.snapshot_seq` in `/rumi/nav_status`).
+  - Rotation pulses publish EXCLUSIVELY onto `/rumi/cmd_vel` (routed through
+    `rumi_cmd_vel_guard` + `cmd_vel_watchdog`, never bypassing raw motor paths).
+  - Pluggable `TiltController` abstraction (default `FixedTiltController` at `0.0°`)
+    lets future camera tilt hardware slot in with zero interface changes.
 
 Guardrails:
-  - Fail-closed charging guard (shared by single goals AND patrols): refuses motion
-    when charging, unknown, stale, or >= 8340 mV CV charging rail.
+  - Fail-closed charging guard (shared by single goals, patrols, and look-around):
+    refuses motion when charging, unknown, stale, or >= 8340 mV CV charging rail.
   - Patrol battery guard: refuse start < 35%; mid-patrol < 25% aborts remaining rooms
     and returns to `study` (or stops immediately if already in `study`).
   - Skip-and-continue: failed/aborted or no-progress room waits 30 s, retries once,
     then skips the room and continues the patrol.
-  - Stops publish zero Twist ONLY onto audited clamped `cmd_vel` (never `/controller/cmd_vel`).
   - Never touches, reads, or exposes TrackMate's HTTP master token.
 """
 
@@ -34,7 +42,9 @@ GO_ROOM_TOPIC = '/rumi/go_room'
 PATROL_TOPIC = '/rumi/patrol'
 STOP_TOPIC = '/rumi/stop'
 NAV_STATUS_TOPIC = '/rumi/nav_status'
-STOP_CMD_VEL_TOPIC = 'cmd_vel'  # Audited clamped path ONLY.
+LOOKAROUND_CMD_VEL_TOPIC = '/rumi/cmd_vel'  # Guarded angular pulses ONLY (never raw cmd_vel).
+STOP_CMD_VEL_TOPIC = 'cmd_vel'              # Audited clamped zero-stop path ONLY.
+CAMERA_SNAPSHOT_PATH = '/snapshot?topic=/ascamera/camera_publisher/rgb0/image'
 
 VALID_NAV_STATES = ('idle', 'navigating', 'arrived', 'failed', 'cancelled')
 PATROL_ALL_ORDER = ('kitchen', 'hall', 'portico', 'bedroom', 'hallway', 'study')
@@ -45,6 +55,7 @@ DEFAULT_BATTERY_STALE_SEC = 15.0
 DEFAULT_STATUS_STALE_SEC = 15.0
 DEFAULT_API_STATUS_URL = 'http://127.0.0.1:8090/api/status'
 DEFAULT_STATUS_HEARTBEAT_SEC = 1.0
+DEFAULT_CONTROL_HZ = 5.0
 
 DEFAULT_PATROL_DWELL_SEC = 20.0
 DEFAULT_PATROL_RETRY_WAIT_SEC = 30.0
@@ -52,6 +63,42 @@ DEFAULT_PATROL_NO_PROGRESS_SEC = 30.0
 DEFAULT_PATROL_PROGRESS_MIN_M = 0.15
 DEFAULT_PATROL_MIN_START_PCT = 35
 DEFAULT_PATROL_ABORT_PCT = 25
+
+DEFAULT_LOOKAROUND_ENABLED = False
+DEFAULT_LOOKAROUND_STEPS = 4
+DEFAULT_LOOKAROUND_SETTLE_SEC = 4.0
+DEFAULT_LOOKAROUND_ANGULAR_Z = 0.38   # Inside ±0.40 guard cap and above 0.35 tank breakaway floor
+MAX_LOOKAROUND_ANGULAR_Z = 0.40       # Matches rumi_cmd_vel_guard hard cap
+DEFAULT_LOOKAROUND_TURN_MAX_SEC = 6.0
+LOOKAROUND_YAW_TOLERANCE_RAD = 0.05
+
+
+class TiltController:
+    """Hardware abstraction for future camera tilt mount (zero interface change when added)."""
+
+    supported_tilts_deg: tuple[float, ...] = (0.0,)
+
+    def set_tilt(self, angle_deg: float) -> float:
+        return 0.0
+
+    def current_tilt_deg(self) -> float:
+        return 0.0
+
+
+class FixedTiltController(TiltController):
+    """Default no-tilt implementation until pan/tilt mount hardware lands."""
+
+    supported_tilts_deg: tuple[float, ...] = (0.0,)
+
+    def __init__(self) -> None:
+        self._tilt_deg: float = 0.0
+
+    def set_tilt(self, angle_deg: float) -> float:
+        self._tilt_deg = 0.0
+        return self._tilt_deg
+
+    def current_tilt_deg(self) -> float:
+        return self._tilt_deg
 
 
 @dataclass(frozen=True)
@@ -103,11 +150,12 @@ class StopDecision:
 class PatrolTickAction:
     """Action returned by `tick()` or `on_result()` for the ROS node / mock Nav2 driver."""
 
-    action: str = 'none'  # 'none' | 'dispatch' | 'cancel_and_stop' | 'cancel_goal'
+    action: str = 'none'  # 'none' | 'dispatch' | 'cancel_and_stop' | 'cancel_goal' | 'lookaround_turn'
     seq: int = 0
     target: RoomTarget | None = None
     cancel_previous: bool = False
     publish_zero: bool = False
+    angular_z: float = 0.0
     status_changed: bool = False
     reason: str = ''
 
@@ -194,6 +242,12 @@ class RumiRoomNavGuardState:
         patrol_progress_min_m: float = DEFAULT_PATROL_PROGRESS_MIN_M,
         patrol_min_start_pct: int = DEFAULT_PATROL_MIN_START_PCT,
         patrol_abort_pct: int = DEFAULT_PATROL_ABORT_PCT,
+        lookaround_enabled: bool = DEFAULT_LOOKAROUND_ENABLED,
+        lookaround_steps: int = DEFAULT_LOOKAROUND_STEPS,
+        lookaround_settle_sec: float = DEFAULT_LOOKAROUND_SETTLE_SEC,
+        lookaround_angular_z: float = DEFAULT_LOOKAROUND_ANGULAR_Z,
+        lookaround_turn_max_sec: float = DEFAULT_LOOKAROUND_TURN_MAX_SEC,
+        tilt_controller: TiltController | None = None,
         clock: Callable[[], float] = time.time,
         mono_clock: Callable[[], float] | None = None,
     ) -> None:
@@ -207,6 +261,12 @@ class RumiRoomNavGuardState:
         self.patrol_progress_min_m = max(0.01, float(patrol_progress_min_m))
         self.patrol_min_start_pct = int(patrol_min_start_pct)
         self.patrol_abort_pct = int(patrol_abort_pct)
+        self.lookaround_enabled = bool(lookaround_enabled)
+        self.lookaround_steps = max(1, int(lookaround_steps))
+        self.lookaround_settle_sec = max(0.5, float(lookaround_settle_sec))
+        self.lookaround_angular_z = min(MAX_LOOKAROUND_ANGULAR_Z, max(0.05, abs(float(lookaround_angular_z))))
+        self.lookaround_turn_max_sec = max(1.0, float(lookaround_turn_max_sec))
+        self.tilt_controller: TiltController = tilt_controller if tilt_controller is not None else FixedTiltController()
         self._clock = clock
         self._mono = mono_clock if mono_clock is not None else clock
 
@@ -222,7 +282,7 @@ class RumiRoomNavGuardState:
         self.patrol_rooms: list[str] = []
         self._patrol_idx: int = 0
         self.skipped_rooms: list[str] = []
-        self._patrol_phase: str = 'none'  # 'none' | 'navigating' | 'dwelling' | 'retry_wait' | 'abort_study'
+        self._patrol_phase: str = 'none'  # 'none' | 'navigating' | 'dwelling' | 'lookaround' | 'retry_wait' | 'abort_study'
         self._patrol_retry_count: int = 0
         self._patrol_succeeded_count: int = 0
         self._phase_deadline: float | None = None
@@ -230,6 +290,17 @@ class RumiRoomNavGuardState:
         self._best_distance: float | None = None
         self._last_progress_xy: tuple[float, float] | None = None
         self._last_progress_at: float | None = None
+
+        # Step 3 look-around state
+        self._lookaround_plan: list[tuple[float, float]] = []
+        self._lookaround_step_idx: int = 0
+        self._lookaround_subphase: str = 'idle'  # 'idle' | 'settling' | 'rotating'
+        self._lookaround_snapshot_ready: bool = False
+        self._lookaround_snapshot_seq: int = 0
+        self._turn_target_rad: float = 0.0
+        self._turn_accum_rad: float = 0.0
+        self._turn_last_yaw: float | None = None
+        self._turn_started_at: float = 0.0
 
     @property
     def seq(self) -> int:
@@ -253,10 +324,15 @@ class RumiRoomNavGuardState:
         return f'{display_idx}/{len(self.patrol_rooms)}'
 
     def dwell_remaining_sec(self) -> float | None:
-        if not self.patrol_active or self._patrol_phase != 'dwelling' or self._phase_deadline is None:
+        if not self.patrol_active or self._phase_deadline is None:
             return None
-        rem = max(0.0, self._phase_deadline - self._mono())
-        return round(rem, 1)
+        if self._patrol_phase == 'dwelling':
+            return round(max(0.0, self._phase_deadline - self._mono()), 1)
+        if self._patrol_phase == 'lookaround':
+            if self._lookaround_subphase == 'settling':
+                return round(max(0.0, self._phase_deadline - self._mono()), 1)
+            return 0.0
+        return None
 
     def resolve_room(self, room_raw: str) -> RoomTarget | None:
         key = str(room_raw or '').strip().lower()
@@ -296,7 +372,24 @@ class RumiRoomNavGuardState:
             return None, 'empty_patrol'
         return targets, 'ok'
 
+    def _clear_lookaround_state(self, *, reset_tilt: bool = True) -> None:
+        was_active = self._lookaround_subphase != 'idle' or bool(self._lookaround_plan)
+        self._lookaround_plan = []
+        self._lookaround_step_idx = 0
+        self._lookaround_subphase = 'idle'
+        self._lookaround_snapshot_ready = False
+        self._turn_target_rad = 0.0
+        self._turn_accum_rad = 0.0
+        self._turn_last_yaw = None
+        self._turn_started_at = 0.0
+        if reset_tilt and was_active:
+            try:
+                self.tilt_controller.set_tilt(0.0)
+            except Exception:
+                pass
+
     def _clear_patrol_state(self, *, keep_history: bool = False) -> None:
+        self._clear_lookaround_state(reset_tilt=True)
         self.patrol_active = False
         self._patrol_phase = 'none'
         self._patrol_retry_count = 0
@@ -310,6 +403,27 @@ class RumiRoomNavGuardState:
             self._patrol_idx = 0
             self.skipped_rooms = []
             self._patrol_succeeded_count = 0
+
+    def _start_lookaround(self) -> PatrolTickAction:
+        """Start a stepped 360° look-around at the arrived room (tilt-ready)."""
+        step_deg = 360.0 / float(self.lookaround_steps)
+        headings = [round(step_deg * i, 1) for i in range(self.lookaround_steps)]
+        tilts = tuple(float(t) for t in self.tilt_controller.supported_tilts_deg) or (0.0,)
+        self._lookaround_plan = [(h, t) for h in headings for t in tilts]
+        self._lookaround_step_idx = 0
+        self._patrol_phase = 'lookaround'
+        self._lookaround_subphase = 'settling'
+        self._phase_deadline = self._mono() + self.lookaround_settle_sec
+        self._lookaround_snapshot_ready = True
+        self._lookaround_snapshot_seq += 1
+        self.tilt_controller.set_tilt(self._lookaround_plan[0][1])
+        self.reason = 'patrol_lookaround'
+        return PatrolTickAction(
+            action='none',
+            publish_zero=True,
+            status_changed=True,
+            reason='patrol_lookaround',
+        )
 
     def _reset_progress_tracker(self) -> None:
         now = self._mono()
@@ -515,10 +629,12 @@ class RumiRoomNavGuardState:
     def _trigger_battery_abort(self, safety: SafetySnapshot) -> PatrolTickAction:
         """Abort remaining patrol rooms below 25% and return to study (or stop if already in study)."""
         had_goal = self.has_active_goal
+        was_rotating = self._patrol_phase == 'lookaround' and self._lookaround_subphase == 'rotating'
         already_in_study = (
             (safety.current_room or '').strip().lower() == RETURN_ROOM_NAME
-            or (self.room == RETURN_ROOM_NAME and self._patrol_phase == 'dwelling')
+            or (self.room == RETURN_ROOM_NAME and self._patrol_phase in ('dwelling', 'lookaround'))
         )
+        self._clear_lookaround_state(reset_tilt=True)
         study_target = self.rooms.get(RETURN_ROOM_NAME)
 
         if already_in_study or study_target is None or safety.charging is True:
@@ -552,6 +668,7 @@ class RumiRoomNavGuardState:
             seq=self._seq,
             target=study_target,
             cancel_previous=had_goal,
+            publish_zero=was_rotating,
             status_changed=True,
             reason='battery_abort_return_study',
         )
@@ -717,6 +834,8 @@ class RumiRoomNavGuardState:
             self._patrol_retry_count = 0
             self.state = 'arrived'
             self.distance_remaining = 0.0
+            if self.lookaround_enabled:
+                return self._start_lookaround()
             if self.patrol_dwell_sec > 0.0:
                 self._patrol_phase = 'dwelling'
                 self._phase_deadline = self._mono() + self.patrol_dwell_sec
@@ -734,8 +853,8 @@ class RumiRoomNavGuardState:
 
         return self._handle_patrol_leg_failure(f'goal_{norm}' if norm else 'goal_failed', snap)
 
-    def tick(self, safety: SafetySnapshot) -> PatrolTickAction:
-        """Advance patrol timers (battery abort, no-progress stall, dwell, retry wait)."""
+    def tick(self, safety: SafetySnapshot, *, current_yaw_rad: float | None = None) -> PatrolTickAction:
+        """Advance patrol timers (battery abort, no-progress stall, look-around, dwell, retry wait)."""
         if not self.patrol_active:
             return PatrolTickAction()
 
@@ -791,7 +910,101 @@ class RumiRoomNavGuardState:
                     reason=next_act.reason or 'no_progress',
                 )
 
-        # 4. Dwell timer completion -> advance to next room (or complete patrol)
+        # 4. Step 3 stepped 360° look-around (settle -> guarded angular pulses -> settle -> next room)
+        if self._patrol_phase == 'lookaround' and self._lookaround_plan:
+            if self._lookaround_subphase == 'settling' and self._phase_deadline is not None:
+                if now < self._phase_deadline:
+                    return PatrolTickAction()
+                prev_heading, _ = self._lookaround_plan[self._lookaround_step_idx]
+                self._lookaround_step_idx += 1
+                if self._lookaround_step_idx >= len(self._lookaround_plan):
+                    self._clear_lookaround_state(reset_tilt=True)
+                    return self._advance_after_room_done(safety)
+
+                next_heading, next_tilt = self._lookaround_plan[self._lookaround_step_idx]
+                delta_deg = next_heading - prev_heading
+                if abs(delta_deg) < 1e-3:
+                    # Same heading, new tilt angle (future tilt mount slots in cleanly here).
+                    self.tilt_controller.set_tilt(next_tilt)
+                    self._phase_deadline = now + self.lookaround_settle_sec
+                    self._lookaround_snapshot_ready = True
+                    self._lookaround_snapshot_seq += 1
+                    self.reason = 'patrol_lookaround'
+                    return PatrolTickAction(
+                        action='none',
+                        publish_zero=True,
+                        status_changed=True,
+                        reason='patrol_lookaround_tilt',
+                    )
+
+                self._lookaround_subphase = 'rotating'
+                self._lookaround_snapshot_ready = False
+                self._turn_target_rad = math.radians(abs(delta_deg))
+                self._turn_accum_rad = 0.0
+                self._turn_last_yaw = (
+                    float(current_yaw_rad)
+                    if current_yaw_rad is not None and math.isfinite(current_yaw_rad)
+                    else None
+                )
+                self._turn_started_at = now
+                self._phase_deadline = now + self.lookaround_turn_max_sec
+                self.reason = 'patrol_lookaround_rotating'
+                return PatrolTickAction(
+                    action='lookaround_turn',
+                    angular_z=self.lookaround_angular_z,
+                    status_changed=True,
+                    reason='patrol_lookaround_rotating',
+                )
+
+            if self._lookaround_subphase == 'rotating':
+                if current_yaw_rad is not None and math.isfinite(current_yaw_rad):
+                    yaw_val = float(current_yaw_rad)
+                    if self._turn_last_yaw is None:
+                        self._turn_last_yaw = yaw_val
+                    else:
+                        dyaw = math.atan2(
+                            math.sin(yaw_val - self._turn_last_yaw),
+                            math.cos(yaw_val - self._turn_last_yaw),
+                        )
+                        self._turn_accum_rad += abs(dyaw)
+                        self._turn_last_yaw = yaw_val
+
+                closed_loop_done = (
+                    self._turn_last_yaw is not None
+                    and self._turn_accum_rad >= (self._turn_target_rad - LOOKAROUND_YAW_TOLERANCE_RAD)
+                )
+                timed_fallback_done = (
+                    self._turn_last_yaw is None
+                    and (now - self._turn_started_at) >= min(
+                        self._turn_target_rad / max(self.lookaround_angular_z, 0.05),
+                        self.lookaround_turn_max_sec,
+                    )
+                )
+                hard_cap_done = self._phase_deadline is not None and now >= self._phase_deadline
+
+                if closed_loop_done or timed_fallback_done or hard_cap_done:
+                    _, next_tilt = self._lookaround_plan[self._lookaround_step_idx]
+                    self.tilt_controller.set_tilt(next_tilt)
+                    self._lookaround_subphase = 'settling'
+                    self._phase_deadline = now + self.lookaround_settle_sec
+                    self._lookaround_snapshot_ready = True
+                    self._lookaround_snapshot_seq += 1
+                    self.reason = 'patrol_lookaround'
+                    return PatrolTickAction(
+                        action='none',
+                        publish_zero=True,
+                        status_changed=True,
+                        reason='patrol_lookaround',
+                    )
+
+                return PatrolTickAction(
+                    action='lookaround_turn',
+                    angular_z=self.lookaround_angular_z,
+                    status_changed=False,
+                    reason='patrol_lookaround_rotating',
+                )
+
+        # 5. Dwell timer completion -> advance to next room (or complete patrol)
         if self._patrol_phase == 'dwelling' and self._phase_deadline is not None:
             if now >= self._phase_deadline:
                 return self._advance_after_room_done(safety)
@@ -835,6 +1048,17 @@ class RumiRoomNavGuardState:
             battery_stale_sec=self.battery_stale_sec,
             status_stale_sec=self.status_stale_sec,
         )
+        lookaround_active = self.patrol_active and self._patrol_phase == 'lookaround'
+        if lookaround_active and self._lookaround_plan and self._lookaround_step_idx < len(self._lookaround_plan):
+            cur_heading, cur_tilt = self._lookaround_plan[self._lookaround_step_idx]
+            cur_step: int | None = self._lookaround_step_idx + 1
+            total_steps = len(self._lookaround_plan)
+        else:
+            cur_heading = None
+            cur_tilt = self.tilt_controller.current_tilt_deg()
+            cur_step = None
+            total_steps = self.lookaround_steps * max(1, len(self.tilt_controller.supported_tilts_deg))
+
         return {
             # Step 1 fields (backward compatible)
             'state': self.state,
@@ -853,6 +1077,20 @@ class RumiRoomNavGuardState:
             'patrol_index': self.patrol_index_str,
             'skipped_rooms': list(self.skipped_rooms),
             'dwell_remaining_sec': self.dwell_remaining_sec(),
+            # Step 3 look-around & tilt-ready fields
+            'lookaround': {
+                'enabled': self.lookaround_enabled,
+                'active': lookaround_active,
+                'phase': self._lookaround_subphase if lookaround_active else 'idle',
+                'step': cur_step,
+                'total_steps': total_steps,
+                'heading_deg': cur_heading,
+                'tilt_deg': cur_tilt,
+                'supported_tilts_deg': list(self.tilt_controller.supported_tilts_deg),
+                'snapshot_ready': bool(lookaround_active and self._lookaround_snapshot_ready),
+                'snapshot_seq': self._lookaround_snapshot_seq,
+                'camera_url_path': CAMERA_SNAPSHOT_PATH,
+            },
         }
 
 
@@ -861,6 +1099,7 @@ def main(args=None) -> None:
     from action_msgs.msg import GoalStatus
     from geometry_msgs.msg import PoseStamped, Twist
     from nav2_msgs.action import NavigateToPose
+    from nav_msgs.msg import Odometry
     from rclpy.action import ActionClient
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -879,6 +1118,12 @@ def main(args=None) -> None:
             self.declare_parameter('patrol_no_progress_sec', DEFAULT_PATROL_NO_PROGRESS_SEC)
             self.declare_parameter('patrol_min_start_pct', DEFAULT_PATROL_MIN_START_PCT)
             self.declare_parameter('patrol_abort_pct', DEFAULT_PATROL_ABORT_PCT)
+            self.declare_parameter('patrol_lookaround_enabled', True)
+            self.declare_parameter('patrol_lookaround_steps', DEFAULT_LOOKAROUND_STEPS)
+            self.declare_parameter('patrol_lookaround_settle_sec', DEFAULT_LOOKAROUND_SETTLE_SEC)
+            self.declare_parameter('patrol_lookaround_angular_z', DEFAULT_LOOKAROUND_ANGULAR_Z)
+            self.declare_parameter('patrol_lookaround_turn_max_sec', DEFAULT_LOOKAROUND_TURN_MAX_SEC)
+            self.declare_parameter('control_hz', DEFAULT_CONTROL_HZ)
 
             rooms_yaml = str(self.get_parameter('rooms_yaml').value)
             self.api_status_url = str(self.get_parameter('api_status_url').value).strip()
@@ -890,6 +1135,12 @@ def main(args=None) -> None:
             patrol_no_progress_sec = float(self.get_parameter('patrol_no_progress_sec').value)
             patrol_min_start_pct = int(self.get_parameter('patrol_min_start_pct').value)
             patrol_abort_pct = int(self.get_parameter('patrol_abort_pct').value)
+            lookaround_enabled = bool(self.get_parameter('patrol_lookaround_enabled').value)
+            lookaround_steps = int(self.get_parameter('patrol_lookaround_steps').value)
+            lookaround_settle_sec = float(self.get_parameter('patrol_lookaround_settle_sec').value)
+            lookaround_angular_z = float(self.get_parameter('patrol_lookaround_angular_z').value)
+            lookaround_turn_max_sec = float(self.get_parameter('patrol_lookaround_turn_max_sec').value)
+            control_hz = max(2.0, min(10.0, float(self.get_parameter('control_hz').value)))
 
             _, rooms, aliases = load_rooms_config(rooms_yaml)
             self.state = RumiRoomNavGuardState(
@@ -902,6 +1153,11 @@ def main(args=None) -> None:
                 patrol_no_progress_sec=patrol_no_progress_sec,
                 patrol_min_start_pct=patrol_min_start_pct,
                 patrol_abort_pct=patrol_abort_pct,
+                lookaround_enabled=lookaround_enabled,
+                lookaround_steps=lookaround_steps,
+                lookaround_settle_sec=lookaround_settle_sec,
+                lookaround_angular_z=lookaround_angular_z,
+                lookaround_turn_max_sec=lookaround_turn_max_sec,
                 clock=time.time,
                 mono_clock=time.monotonic,
             )
@@ -909,6 +1165,7 @@ def main(args=None) -> None:
             self._lock = threading.RLock()
             self._active_goal_handle: Any = None
             self._last_feedback_pub_at: float = 0.0
+            self._odom_yaw_rad: float | None = None
 
             # Direct battery subscription (second source for fail-closed checks)
             self._ros_batt_mv: int | None = None
@@ -929,6 +1186,7 @@ def main(args=None) -> None:
                 durability=DurabilityPolicy.TRANSIENT_LOCAL,
             )
             self.status_pub = self.create_publisher(String, NAV_STATUS_TOPIC, status_qos)
+            self.rumi_cmd_vel_pub = self.create_publisher(Twist, LOOKAROUND_CMD_VEL_TOPIC, 10)
             self.cmd_vel_pub = self.create_publisher(Twist, STOP_CMD_VEL_TOPIC, 10)
             self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
 
@@ -936,7 +1194,9 @@ def main(args=None) -> None:
             self.create_subscription(String, PATROL_TOPIC, self._on_patrol, 10)
             self.create_subscription(String, STOP_TOPIC, self._on_stop, 10)
             self.create_subscription(UInt16, '/ros_robot_controller/battery', self._on_battery, 10)
+            self.create_subscription(Odometry, '/odom', self._on_odom, 10)
 
+            self.create_timer(1.0 / control_hz, self._on_control_tick)
             self.create_timer(heartbeat_sec, self._on_heartbeat)
             self._refresh_api_status(timeout_sec=0.8)
             self._publish_status()
@@ -944,8 +1204,16 @@ def main(args=None) -> None:
             self.get_logger().info(
                 f'rumi_room_nav_guard active ({GO_ROOM_TOPIC}, {PATROL_TOPIC}, {STOP_TOPIC} -> {NAV_STATUS_TOPIC}, '
                 f'{len(rooms)} rooms, dwell={patrol_dwell_sec:.0f}s, retry_wait={patrol_retry_wait_sec:.0f}s, '
-                f'batt_guard={patrol_min_start_pct}%/{patrol_abort_pct}%)'
+                f'batt_guard={patrol_min_start_pct}%/{patrol_abort_pct}%, '
+                f'lookaround={lookaround_enabled} [{lookaround_steps}x{360 // max(1, lookaround_steps)}deg @ {lookaround_angular_z:.2f}rad/s])'
             )
+
+        def _on_odom(self, msg: Odometry) -> None:
+            q = msg.pose.pose.orientation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            if math.isfinite(yaw):
+                with self._lock:
+                    self._odom_yaw_rad = yaw
 
         def _on_battery(self, msg: UInt16) -> None:
             with self._lock:
@@ -1113,26 +1381,41 @@ def main(args=None) -> None:
                 lambda fut, r=target.name, s=seq: self._on_goal_response(fut, r, s)
             )
 
+        def _publish_zero_stop(self) -> None:
+            zero = Twist()
+            self.rumi_cmd_vel_pub.publish(zero)
+            self.cmd_vel_pub.publish(zero)
+
         def _execute_patrol_action(self, act: PatrolTickAction) -> None:
             cancel_future = None
             if act.cancel_previous or act.action in ('cancel_and_stop', 'cancel_goal'):
                 with self._lock:
                     cancel_future = self._cancel_active_goal_locked()
             if act.publish_zero:
-                self.cmd_vel_pub.publish(Twist())
-            if act.action == 'dispatch' and act.target is not None:
+                self._publish_zero_stop()
+            if act.action == 'lookaround_turn':
+                # Strictly publish angular pulses onto guarded /rumi/cmd_vel (NEVER raw cmd_vel).
+                tw = Twist()
+                tw.angular.z = float(act.angular_z)
+                self.rumi_cmd_vel_pub.publish(tw)
+                if act.status_changed:
+                    self._publish_status()
+            elif act.action == 'dispatch' and act.target is not None:
                 self._dispatch_after_cancel(cancel_future, act.target, act.seq)
             elif act.status_changed:
                 self._publish_status()
 
-        def _on_heartbeat(self) -> None:
-            self._refresh_api_status(timeout_sec=0.5)
+        def _on_control_tick(self) -> None:
             safety = self._current_safety_snapshot()
             with self._lock:
-                act = self.state.tick(safety)
-            self._execute_patrol_action(act)
-            if act.action == 'none' and not act.status_changed:
-                self._publish_status()
+                yaw = self._odom_yaw_rad
+                act = self.state.tick(safety, current_yaw_rad=yaw)
+            if act.action != 'none' or act.publish_zero or act.status_changed:
+                self._execute_patrol_action(act)
+
+        def _on_heartbeat(self) -> None:
+            self._refresh_api_status(timeout_sec=0.5)
+            self._publish_status()
 
         def _on_go_room(self, msg: String) -> None:
             room_raw = msg.data
@@ -1192,7 +1475,7 @@ def main(args=None) -> None:
                 decision = self.state.request_stop()
                 self._cancel_active_goal_locked()
             if decision.publish_zero:
-                self.cmd_vel_pub.publish(Twist())
+                self._publish_zero_stop()
             self.get_logger().warning(
                 f"Received {STOP_TOPIC} (had_active_goal={decision.had_active_goal}, "
                 f"had_active_patrol={decision.had_active_patrol}, reason={decision.reason})"
@@ -1290,7 +1573,7 @@ def main(args=None) -> None:
         try:
             with node._lock:
                 node._cancel_active_goal_locked()
-            node.cmd_vel_pub.publish(Twist())
+            node._publish_zero_stop()
         except Exception:
             pass
         node.destroy_node()

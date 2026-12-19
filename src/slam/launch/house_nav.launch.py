@@ -64,6 +64,7 @@ def launch_setup(context):
     enable_rumi_driving = LaunchConfiguration('enable_rumi_driving', default='false').perform(context)
     rumi_driving_enabled = enable_rumi_driving.lower() == 'true'
     patrol_dwell_sec = float(LaunchConfiguration('patrol_dwell_sec', default='20.0').perform(context))
+    patrol_lookaround_enabled = LaunchConfiguration('patrol_lookaround_enabled', default='true').perform(context)
     use_joy = LaunchConfiguration('use_joy', default='false').perform(context)
     sim = LaunchConfiguration('sim', default='false').perform(context)
     master_name = LaunchConfiguration('master_name', default=os.environ.get('MASTER', '/')).perform(context)
@@ -297,6 +298,12 @@ def launch_setup(context):
                 'patrol_no_progress_sec': 30.0,
                 'patrol_min_start_pct': 35,
                 'patrol_abort_pct': 25,
+                'patrol_lookaround_enabled': patrol_lookaround_enabled.lower() == 'true',
+                'patrol_lookaround_steps': 4,
+                'patrol_lookaround_settle_sec': 4.0,
+                'patrol_lookaround_angular_z': 0.38,
+                'patrol_lookaround_turn_max_sec': 6.0,
+                'control_hz': 5.0,
             }],
         )
         group_actions.append(TimerAction(period=4.5, actions=[rumi_guard_node]))
@@ -387,6 +394,7 @@ def launch_setup(context):
         DeclareLaunchArgument('rosbridge_address', default_value=''),
         DeclareLaunchArgument('enable_rumi_driving', default_value='false'),
         DeclareLaunchArgument('patrol_dwell_sec', default_value='20.0'),
+        DeclareLaunchArgument('patrol_lookaround_enabled', default_value='true'),
         DeclareLaunchArgument('use_joy', default_value='false'),
         DeclareLaunchArgument('sim', default_value='false'),
         DeclareLaunchArgument('master_name', default_value=master_name),

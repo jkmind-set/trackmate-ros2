@@ -19,8 +19,11 @@ ROOMS_YAML = os.path.abspath(
 sys.path.insert(0, SLAM_DIR)
 
 from rumi_room_nav_guard import (
+    CAMERA_SNAPSHOT_PATH,
     CHARGING_CV_RAIL_MV,
     GO_ROOM_TOPIC,
+    LOOKAROUND_CMD_VEL_TOPIC,
+    MAX_LOOKAROUND_ANGULAR_Z,
     NAV_STATUS_TOPIC,
     PATROL_TOPIC,
     STOP_CMD_VEL_TOPIC,
@@ -29,6 +32,7 @@ from rumi_room_nav_guard import (
     PatrolTickAction,
     RumiRoomNavGuardState,
     SafetySnapshot,
+    TiltController,
     check_charging_safety,
     load_rooms_config,
 )
@@ -549,6 +553,227 @@ class RumiPatrolTests(unittest.TestCase):
             self.nav.tick_for(5.0, safe)
         self.assertIn(dec.seq, self.nav.cancelled)
         self.assertIn('patrol_retry_wait:no_progress', self.guard.reason)
+
+
+class MockServoTiltController(TiltController):
+    supported_tilts_deg = (0.0, -15.0, 15.0)
+
+    def __init__(self) -> None:
+        self._tilt = 0.0
+        self.history: list[float] = []
+
+    def set_tilt(self, angle_deg: float) -> float:
+        self._tilt = float(angle_deg)
+        self.history.append(self._tilt)
+        return self._tilt
+
+    def current_tilt_deg(self) -> float:
+        return self._tilt
+
+
+class RumiLookAroundTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        _, self.rooms, self.aliases = load_rooms_config(ROOMS_YAML)
+
+    def test_lookaround_topic_and_angular_speed_cap_invariants(self):
+        self.assertEqual(LOOKAROUND_CMD_VEL_TOPIC, '/rumi/cmd_vel')
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            lookaround_enabled=True,
+            lookaround_angular_z=2.5,  # Over-cap attempt must be clamped to <= 0.40 rad/s
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        self.assertLessEqual(guard.lookaround_angular_z, MAX_LOOKAROUND_ANGULAR_Z)
+
+    def test_stepped_360_lookaround_with_closed_loop_yaw_and_snapshot_sync(self):
+        import math
+
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            lookaround_enabled=True,
+            lookaround_steps=4,
+            lookaround_settle_sec=4.0,
+            lookaround_angular_z=0.38,
+            lookaround_turn_max_sec=6.0,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        safe = _safe_snapshot(pct=75, current_room='study')
+        dec = guard.request_patrol('kitchen,study', safe)
+        self.assertTrue(dec.accepted)
+
+        # Arrive at kitchen -> immediately settles at 0 deg (step 1/4, snapshot_ready=True)
+        act0 = guard.on_result(dec.seq, 'succeeded', safe)
+        self.assertTrue(act0.publish_zero)
+        st = guard.build_status_payload(safe)
+        la = st['lookaround']
+        self.assertTrue(la['enabled'])
+        self.assertTrue(la['active'])
+        self.assertEqual(la['phase'], 'settling')
+        self.assertEqual((la['step'], la['total_steps']), (1, 4))
+        self.assertEqual(la['heading_deg'], 0.0)
+        self.assertEqual(la['tilt_deg'], 0.0)
+        self.assertTrue(la['snapshot_ready'])
+        self.assertEqual(la['snapshot_seq'], 1)
+        self.assertEqual(la['camera_url_path'], CAMERA_SNAPSHOT_PATH)
+
+        # Simulate closed-loop 90-deg turns across ±pi boundary for steps 2, 3, 4
+        yaw = 2.5  # rad (will wrap across +pi -> -pi during turns!)
+        seen_headings = [0.0]
+        seen_seqs = [1]
+        turn_pulses = 0
+        dispatched_next = None
+
+        for _ in range(250):  # up to 50s at 5 Hz
+            self.clock.advance(0.2)
+            act = guard.tick(safe, current_yaw_rad=yaw)
+            if act.action == 'lookaround_turn':
+                self.assertAlmostEqual(act.angular_z, 0.38, places=6)
+                turn_pulses += 1
+                # Advance simulated yaw and wrap into [-pi, pi]
+                yaw = math.atan2(math.sin(yaw + act.angular_z * 0.2), math.cos(yaw + act.angular_z * 0.2))
+            elif act.action == 'dispatch':
+                dispatched_next = act.target.name
+                break
+            st_now = guard.build_status_payload(safe)['lookaround']
+            if st_now['snapshot_ready'] and st_now['snapshot_seq'] not in seen_seqs:
+                seen_seqs.append(st_now['snapshot_seq'])
+                seen_headings.append(st_now['heading_deg'])
+
+        self.assertEqual(seen_headings, [0.0, 90.0, 180.0, 270.0])
+        self.assertEqual(seen_seqs, [1, 2, 3, 4])
+        self.assertGreater(turn_pulses, 30)
+        self.assertEqual(dispatched_next, 'study')
+        self.assertFalse(guard.build_status_payload(safe)['lookaround']['active'])
+
+    def test_lookaround_hard_time_cap_prevents_endless_spin_on_stalled_odom(self):
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            lookaround_enabled=True,
+            lookaround_steps=2,
+            lookaround_settle_sec=2.0,
+            lookaround_angular_z=0.38,
+            lookaround_turn_max_sec=5.0,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        safe = _safe_snapshot(pct=75)
+        dec = guard.request_patrol('kitchen', safe)
+        guard.on_result(dec.seq, 'succeeded', safe)
+
+        # Finish step 1 settle (2s) -> starts rotating with stalled odom yaw = 0.0
+        self.clock.advance(2.0)
+        act_rot = guard.tick(safe, current_yaw_rad=0.0)
+        self.assertEqual(act_rot.action, 'lookaround_turn')
+
+        # Keep yaw frozen at 0.0 for 5.0s -> hard cap MUST stop turn and settle step 2!
+        stopped = False
+        for _ in range(30):
+            self.clock.advance(0.2)
+            act = guard.tick(safe, current_yaw_rad=0.0)
+            if act.publish_zero:
+                stopped = True
+                break
+        self.assertTrue(stopped)
+        la = guard.build_status_payload(safe)['lookaround']
+        self.assertEqual(la['phase'], 'settling')
+        self.assertEqual(la['step'], 2)
+        self.assertTrue(la['snapshot_ready'])
+
+    def test_stop_and_battery_abort_interrupt_lookaround_mid_rotation(self):
+        # Case A: /rumi/stop mid-rotation
+        tilt = MockServoTiltController()
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            lookaround_enabled=True,
+            lookaround_steps=4,
+            lookaround_settle_sec=2.0,
+            tilt_controller=tilt,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        safe = _safe_snapshot(pct=75, current_room='kitchen')
+        dec = guard.request_patrol('kitchen,study', safe)
+        guard.on_result(dec.seq, 'succeeded', safe)
+        # Advance through all 3 tilts at heading 0 -> starts rotating to 90 deg
+        for _ in range(3):
+            self.clock.advance(2.0)
+            act = guard.tick(safe, current_yaw_rad=0.0)
+        self.assertEqual(act.action, 'lookaround_turn')
+
+        stop = guard.request_stop()
+        self.assertTrue(stop.publish_zero)
+        self.assertFalse(guard.patrol_active)
+        self.assertFalse(guard.build_status_payload(safe)['lookaround']['active'])
+        self.assertEqual(tilt.current_tilt_deg(), 0.0)
+
+        # Case B: battery < 25% mid-rotation -> zeroes turn, resets tilt, returns to study
+        dec2 = guard.request_patrol('kitchen,hall', safe)
+        guard.on_result(dec2.seq, 'succeeded', safe)
+        for _ in range(3):
+            self.clock.advance(2.0)
+            act2 = guard.tick(safe, current_yaw_rad=0.0)
+        self.assertEqual(act2.action, 'lookaround_turn')
+
+        low_batt = _safe_snapshot(pct=24, mv=7280, current_room='kitchen')
+        self.clock.advance(0.2)
+        abort_act = guard.tick(low_batt, current_yaw_rad=0.1)
+        self.assertEqual(abort_act.action, 'dispatch')
+        self.assertEqual(abort_act.target.name, 'study')
+        self.assertTrue(abort_act.publish_zero)
+        self.assertEqual(abort_act.reason, 'battery_abort_return_study')
+        self.assertEqual(tilt.current_tilt_deg(), 0.0)
+
+    def test_future_tilt_mount_slots_in_without_interface_change(self):
+        tilt = MockServoTiltController()
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            lookaround_enabled=True,
+            lookaround_steps=2,  # 0 deg and 180 deg x 3 tilts = 6 total steps
+            lookaround_settle_sec=2.0,
+            lookaround_turn_max_sec=4.0,
+            tilt_controller=tilt,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        safe = _safe_snapshot(pct=75, current_room='kitchen')
+        dec = guard.request_patrol('kitchen', safe)
+        guard.on_result(dec.seq, 'succeeded', safe)
+
+        captured: list[tuple[float, float]] = []
+        last_seq = 0
+        # Open-loop (current_yaw_rad=None) exercises timed fallback too!
+        for _ in range(150):
+            st = guard.build_status_payload(safe)['lookaround']
+            if st['snapshot_ready'] and st['snapshot_seq'] != last_seq:
+                last_seq = st['snapshot_seq']
+                captured.append((st['heading_deg'], st['tilt_deg']))
+            if not guard.patrol_active:
+                break
+            self.clock.advance(0.2)
+            guard.tick(safe, current_yaw_rad=None)
+
+        self.assertEqual(
+            captured,
+            [
+                (0.0, 0.0),
+                (0.0, -15.0),
+                (0.0, 15.0),
+                (180.0, 0.0),
+                (180.0, -15.0),
+                (180.0, 15.0),
+            ],
+        )
+        self.assertFalse(guard.patrol_active)
+        self.assertEqual(guard.reason, 'patrol_complete')
+        self.assertEqual(tilt.current_tilt_deg(), 0.0)
 
 
 if __name__ == '__main__':
