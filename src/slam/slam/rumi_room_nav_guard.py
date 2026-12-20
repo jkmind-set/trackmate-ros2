@@ -310,6 +310,29 @@ class RoomTarget:
     y: float
     yaw: float = 0.0
     frame_id: str = 'map'
+    transit_label: str | None = None
+
+
+@dataclass(frozen=True)
+class DoorwayCorridor:
+    """Declarative straight-crossing doorway corridor (align perpendicular before crossing strip)."""
+
+    name: str
+    room: str
+    inside_x: float
+    inside_y: float
+    outside_x: float
+    outside_y: float
+    inside_min_x: float
+    frame_id: str = 'map'
+
+    @property
+    def exit_yaw(self) -> float:
+        return math.atan2(self.outside_y - self.inside_y, self.outside_x - self.inside_x)
+
+    @property
+    def enter_yaw(self) -> float:
+        return math.atan2(self.inside_y - self.outside_y, self.inside_x - self.outside_x)
 
 
 @dataclass(frozen=True)
@@ -399,6 +422,112 @@ def load_rooms_config(rooms_yaml: str) -> tuple[str, dict[str, RoomTarget], dict
     return frame_id, rooms, aliases
 
 
+def load_doorways_config(rooms_yaml: str) -> list[DoorwayCorridor]:
+    """Load optional straight-crossing `doorways:` corridors from `house_rooms.yaml`."""
+    if not rooms_yaml or not os.path.isfile(rooms_yaml):
+        return []
+    with open(rooms_yaml, 'r', encoding='utf-8') as f:
+        data = yaml.safe_load(f) or {}
+    frame_id = str(data.get('frame_id', 'map'))
+    doorways: list[DoorwayCorridor] = []
+    for raw_name, cfg in (data.get('doorways') or {}).items():
+        if not isinstance(cfg, dict):
+            continue
+        room = str(cfg.get('room', '')).strip().lower()
+        inside = cfg.get('inside')
+        outside = cfg.get('outside')
+        if not room or not isinstance(inside, dict) or not isinstance(outside, dict):
+            continue
+        if 'x' not in inside or 'y' not in inside or 'x' not in outside or 'y' not in outside:
+            continue
+        ix, iy = float(inside['x']), float(inside['y'])
+        ox, oy = float(outside['x']), float(outside['y'])
+        inside_min_x = float(cfg.get('inside_min_x', 0.5 * (ix + ox)))
+        doorways.append(
+            DoorwayCorridor(
+                name=str(raw_name).strip().lower(),
+                room=room,
+                inside_x=ix,
+                inside_y=iy,
+                outside_x=ox,
+                outside_y=oy,
+                inside_min_x=inside_min_x,
+                frame_id=frame_id,
+            )
+        )
+    return doorways
+
+
+def plan_room_transit_waypoints(
+    target: RoomTarget,
+    safety: SafetySnapshot,
+    doorways: list[DoorwayCorridor] | tuple[DoorwayCorridor, ...],
+) -> list[RoomTarget]:
+    """Return ordered `[approach, cross, ..., target]` waypoints for straight doorway crossings.
+
+    If no configured doorway separates the robot's current side from `target`, returns `[target]`.
+    """
+    if not doorways:
+        return [target]
+
+    waypoints: list[RoomTarget] = []
+    for dw in doorways:
+        if safety.pose_x is not None and math.isfinite(safety.pose_x):
+            robot_in_room = float(safety.pose_x) >= dw.inside_min_x
+        else:
+            robot_in_room = (safety.current_room or '').strip().lower() == dw.room
+
+        if robot_in_room and target.name != dw.room:
+            # Exiting room -> align straight inside, cross straight outside, then go to target
+            yaw = dw.exit_yaw
+            waypoints.append(
+                RoomTarget(
+                    name=target.name,
+                    x=dw.inside_x,
+                    y=dw.inside_y,
+                    yaw=yaw,
+                    frame_id=target.frame_id,
+                    transit_label=f'doorway_approach:{dw.name}',
+                )
+            )
+            waypoints.append(
+                RoomTarget(
+                    name=target.name,
+                    x=dw.outside_x,
+                    y=dw.outside_y,
+                    yaw=yaw,
+                    frame_id=target.frame_id,
+                    transit_label=f'doorway_cross:{dw.name}',
+                )
+            )
+        elif (not robot_in_room) and target.name == dw.room:
+            # Entering room -> align straight outside, cross straight inside, then go to target
+            yaw = dw.enter_yaw
+            waypoints.append(
+                RoomTarget(
+                    name=target.name,
+                    x=dw.outside_x,
+                    y=dw.outside_y,
+                    yaw=yaw,
+                    frame_id=target.frame_id,
+                    transit_label=f'doorway_approach:{dw.name}',
+                )
+            )
+            waypoints.append(
+                RoomTarget(
+                    name=target.name,
+                    x=dw.inside_x,
+                    y=dw.inside_y,
+                    yaw=yaw,
+                    frame_id=target.frame_id,
+                    transit_label=f'doorway_cross:{dw.name}',
+                )
+            )
+
+    waypoints.append(target)
+    return waypoints
+
+
 def check_charging_safety(
     safety: SafetySnapshot,
     *,
@@ -445,6 +574,7 @@ class RumiRoomNavGuardState:
         *,
         rooms: dict[str, RoomTarget],
         aliases: dict[str, str] | None = None,
+        doorways: list[DoorwayCorridor] | tuple[DoorwayCorridor, ...] | None = None,
         battery_stale_sec: float = DEFAULT_BATTERY_STALE_SEC,
         status_stale_sec: float = DEFAULT_STATUS_STALE_SEC,
         patrol_dwell_sec: float = DEFAULT_PATROL_DWELL_SEC,
@@ -470,6 +600,7 @@ class RumiRoomNavGuardState:
     ) -> None:
         self.rooms = dict(rooms)
         self.aliases = dict(aliases or {})
+        self.doorways: tuple[DoorwayCorridor, ...] = tuple(doorways or ())
         self.battery_stale_sec = float(battery_stale_sec)
         self.status_stale_sec = float(status_stale_sec)
         self.patrol_dwell_sec = max(0.0, float(patrol_dwell_sec))
@@ -544,6 +675,7 @@ class RumiRoomNavGuardState:
         self.reason: str = 'ready'
         self.distance_remaining: float | None = None
         self._seq: int = 0
+        self._pending_waypoints: list[RoomTarget] = []
 
         # Step 2/4 patrol & policy state
         self.patrol_active: bool = False
@@ -682,6 +814,7 @@ class RumiRoomNavGuardState:
 
     def _clear_patrol_state(self, *, keep_history: bool = False) -> None:
         self._clear_lookaround_state(reset_tilt=True)
+        self._pending_waypoints = []
         self.patrol_active = False
         self._patrol_phase = 'none'
         self._patrol_retry_count = 0
@@ -760,15 +893,48 @@ class RumiRoomNavGuardState:
         self.pose_verify_reason = str(res.reason)
         return res
 
+    def _plan_room_waypoints(
+        self,
+        target: RoomTarget,
+        safety: SafetySnapshot,
+        relocalized_pose: tuple[float, float, float] | None = None,
+    ) -> list[RoomTarget]:
+        eff_safety = safety
+        if relocalized_pose is not None:
+            eff_safety = SafetySnapshot(
+                status_known=safety.status_known,
+                charging=safety.charging,
+                battery_mv=safety.battery_mv,
+                battery_pct=safety.battery_pct,
+                battery_stale=safety.battery_stale,
+                battery_age_sec=safety.battery_age_sec,
+                status_age_sec=safety.status_age_sec,
+                current_room=safety.current_room,
+                pose_uncertainty=safety.pose_uncertainty,
+                pose_known=True,
+                pose_x=relocalized_pose[0],
+                pose_y=relocalized_pose[1],
+                pose_yaw=relocalized_pose[2],
+            )
+        return plan_room_transit_waypoints(target, eff_safety, self.doorways)
+
     def _start_patrol_leg(
         self,
         target: RoomTarget,
         *,
         reason: str,
         cancel_previous: bool,
+        safety: SafetySnapshot | None = None,
         relocalized_pose: tuple[float, float, float] | None = None,
         clear_costmaps: bool = False,
     ) -> PatrolTickAction:
+        wps = (
+            self._plan_room_waypoints(target, safety, relocalized_pose=relocalized_pose)
+            if safety is not None
+            else [target]
+        )
+        first_wp = wps[0]
+        self._pending_waypoints = list(wps[1:])
         self._seq += 1
         self.state = 'navigating'
         self.room = target.name
@@ -780,7 +946,7 @@ class RumiRoomNavGuardState:
         return PatrolTickAction(
             action='dispatch',
             seq=self._seq,
-            target=target,
+            target=first_wp,
             cancel_previous=cancel_previous,
             status_changed=True,
             reason=reason,
@@ -829,6 +995,9 @@ class RumiRoomNavGuardState:
 
         replacing = self.has_active_goal or self.patrol_active
         self._clear_patrol_state(keep_history=False)
+        wps = self._plan_room_waypoints(target, safety)
+        first_wp = wps[0]
+        self._pending_waypoints = list(wps[1:])
         self._seq += 1
         self.state = 'navigating'
         self.room = target.name
@@ -837,7 +1006,7 @@ class RumiRoomNavGuardState:
         return RoomGoalDecision(
             accepted=True,
             seq=self._seq,
-            target=target,
+            target=first_wp,
             cancel_previous=replacing,
             reason=self.reason,
         )
@@ -1123,13 +1292,14 @@ class RumiRoomNavGuardState:
             first_target,
             reason='patrol_replaced' if replacing else 'patrol_started',
             cancel_previous=replacing,
+            safety=safety,
             relocalized_pose=reloc_pose,
             clear_costmaps=clear_cm,
         )
         return RoomGoalDecision(
             accepted=True,
             seq=act.seq,
-            target=first_target,
+            target=act.target,
             cancel_previous=replacing,
             reason=act.reason,
             relocalized_pose=reloc_pose,
@@ -1196,7 +1366,10 @@ class RumiRoomNavGuardState:
                 reason='battery_abort_return_study',
             )
 
-        # Dispatch study as the final return goal
+        # Dispatch study as the final return goal (with doorway straight crossing if outside)
+        wps = self._plan_room_waypoints(study_target, safety)
+        first_wp = wps[0]
+        self._pending_waypoints = list(wps[1:])
         self._seq += 1
         self._patrol_phase = 'abort_study'
         self._patrol_retry_count = 0
@@ -1209,7 +1382,7 @@ class RumiRoomNavGuardState:
         return PatrolTickAction(
             action='dispatch',
             seq=self._seq,
-            target=study_target,
+            target=first_wp,
             cancel_previous=had_goal,
             publish_zero=was_rotating,
             status_changed=True,
@@ -1285,12 +1458,14 @@ class RumiRoomNavGuardState:
             next_target,
             reason='patrol_next_room',
             cancel_previous=False,
+            safety=safety,
             relocalized_pose=reloc_pose,
             clear_costmaps=clear_cm,
         )
 
     def _handle_patrol_leg_failure(self, failure_reason: str, safety: SafetySnapshot) -> PatrolTickAction:
         """Handle patrol leg failure: immediate planner failure re-verifies once + clears costmaps + retries; else retry/skip."""
+        self._pending_waypoints = []
         if self._patrol_phase == 'abort_study':
             if self._patrol_retry_count == 0:
                 self._patrol_retry_count = 1
@@ -1339,6 +1514,7 @@ class RumiRoomNavGuardState:
                     retry_target,
                     reason='patrol_planner_abort_relocalized_retry',
                     cancel_previous=False,
+                    safety=safety,
                     relocalized_pose=reloc_pose,
                     clear_costmaps=True,
                 )
@@ -1440,14 +1616,30 @@ class RumiRoomNavGuardState:
 
         if not self.patrol_active:
             if norm == 'succeeded':
+                if self._pending_waypoints:
+                    next_wp = self._pending_waypoints.pop(0)
+                    self._seq += 1
+                    self.state = 'navigating'
+                    self.room = next_wp.name
+                    self.reason = next_wp.transit_label or 'doorway_cleared_to_room'
+                    self.distance_remaining = None
+                    return PatrolTickAction(
+                        action='dispatch',
+                        seq=self._seq,
+                        target=next_wp,
+                        status_changed=True,
+                        reason=self.reason,
+                    )
                 self.state = 'arrived'
                 self.reason = 'ok'
                 self.distance_remaining = 0.0
             elif norm in ('canceled', 'cancelled'):
+                self._pending_waypoints = []
                 self.state = 'cancelled'
                 self.reason = 'cancelled'
                 self.distance_remaining = None
             else:
+                self._pending_waypoints = []
                 self.state = 'failed'
                 self.reason = f'goal_{norm}' if norm else 'goal_failed'
                 self.distance_remaining = None
@@ -1455,6 +1647,21 @@ class RumiRoomNavGuardState:
 
         # Patrol mode terminal Nav2 outcome
         if norm == 'succeeded':
+            if self._pending_waypoints:
+                next_wp = self._pending_waypoints.pop(0)
+                self._seq += 1
+                self.state = 'navigating'
+                self.room = next_wp.name
+                self.reason = next_wp.transit_label or 'doorway_cleared_to_room'
+                self.distance_remaining = None
+                self._reset_progress_tracker()
+                return PatrolTickAction(
+                    action='dispatch',
+                    seq=self._seq,
+                    target=next_wp,
+                    status_changed=True,
+                    reason=self.reason,
+                )
             if self._patrol_phase == 'abort_study':
                 self._clear_patrol_state(keep_history=True)
                 self.state = 'arrived'
@@ -1780,6 +1987,9 @@ class RumiRoomNavGuardState:
                         self.state = 'failed'
                         self.reason = 'battery_abort_study_failed'
                         return PatrolTickAction(action='none', status_changed=True, reason=self.reason)
+                    wps = self._plan_room_waypoints(study_target, safety, relocalized_pose=reloc_pose)
+                    first_wp = wps[0]
+                    self._pending_waypoints = list(wps[1:])
                     self._seq += 1
                     self._patrol_phase = 'abort_study'
                     self._phase_deadline = None
@@ -1791,7 +2001,7 @@ class RumiRoomNavGuardState:
                     return PatrolTickAction(
                         action='dispatch',
                         seq=self._seq,
-                        target=study_target,
+                        target=first_wp,
                         cancel_previous=False,
                         status_changed=True,
                         reason='battery_abort_return_study',
@@ -1804,6 +2014,7 @@ class RumiRoomNavGuardState:
                     retry_target,
                     reason='patrol_retry',
                     cancel_previous=False,
+                    safety=safety,
                     relocalized_pose=reloc_pose,
                     clear_costmaps=clear_cm,
                 )
@@ -2006,9 +2217,11 @@ def main(args=None) -> None:
             )
 
             _, rooms, aliases = load_rooms_config(rooms_yaml)
+            doorways = load_doorways_config(rooms_yaml)
             self.state = RumiRoomNavGuardState(
                 rooms=rooms,
                 aliases=aliases,
+                doorways=doorways,
                 battery_stale_sec=self.battery_stale_sec,
                 status_stale_sec=self.status_stale_sec,
                 patrol_dwell_sec=patrol_dwell_sec,
@@ -2079,7 +2292,7 @@ def main(args=None) -> None:
 
             self.get_logger().info(
                 f'rumi_room_nav_guard active ({GO_ROOM_TOPIC}, {PATROL_TOPIC}, {STOP_TOPIC} -> {NAV_STATUS_TOPIC}, '
-                f'{len(rooms)} rooms, dwell={patrol_dwell_sec:.0f}s, retry_wait={patrol_retry_wait_sec:.0f}s, '
+                f'{len(rooms)} rooms, doorways={[d.name for d in doorways]}, dwell={patrol_dwell_sec:.0f}s, retry_wait={patrol_retry_wait_sec:.0f}s, '
                 f'leg_timeout={eff_policy.leg_timeout_sec:.0f}s, no_progress={eff_policy.no_progress_sec:.0f}s, '
                 f'batt_guard={eff_policy.start_battery_pct}%/<={eff_policy.abort_battery_pct}%, '
                 f'auto_patrol={eff_policy.auto_patrol_enabled}, interval={eff_policy.min_interval_sec:.0f}s, '
@@ -2362,8 +2575,9 @@ def main(args=None) -> None:
             goal.pose = pose
 
             self._publish_status()
+            transit_note = f' [{target.transit_label}]' if target.transit_label else ''
             self.get_logger().info(
-                f"Dispatching Rumi room goal '{target.name}' ({target.x:.2f}, {target.y:.2f}) [seq={seq}]"
+                f"Dispatching Rumi room goal '{target.name}'{transit_note} ({target.x:.2f}, {target.y:.2f}, yaw={math.degrees(target.yaw):.0f}deg) [seq={seq}]"
             )
             send_future = self.nav_client.send_goal_async(
                 goal,

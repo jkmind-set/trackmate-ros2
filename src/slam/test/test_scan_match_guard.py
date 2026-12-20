@@ -27,10 +27,13 @@ MAP_YAML = os.path.abspath(
 sys.path.insert(0, SLAM_DIR)
 
 from rumi_room_nav_guard import (
+    DoorwayCorridor,
     PatrolTickAction,
     RumiRoomNavGuardState,
     SafetySnapshot,
+    load_doorways_config,
     load_rooms_config,
+    plan_room_transit_waypoints,
 )
 from scan_match_guard import (
     MapScanMatcher,
@@ -504,6 +507,131 @@ class ScanMatchGuardTests(unittest.TestCase):
             dwb = yaml.safe_load(f)
         fp = dwb['controller_server']['ros__parameters']['FollowPath']
         self.assertAlmostEqual(fp['PathAlign.forward_point_distance'], 0.25, places=3)
+        gc = dwb['controller_server']['ros__parameters']['general_goal_checker']
+        self.assertAlmostEqual(gc['yaw_goal_tolerance'], 0.30, places=3)
+
+    def test_study_door_straight_crossing_waypoints_exit_enter_and_same_side(self):
+        """Straight doorway transit: align perpendicular before crossing Study strip, direct when same side."""
+        import math
+
+        doorways = load_doorways_config(ROOMS_YAML)
+        self.assertEqual(len(doorways), 1)
+        dw = doorways[0]
+        self.assertEqual(dw.name, 'study_door')
+        self.assertEqual(dw.room, 'study')
+        self.assertAlmostEqual(dw.inside_y, dw.outside_y, places=3)
+        self.assertAlmostEqual(abs(dw.exit_yaw), math.pi, places=3)
+        self.assertAlmostEqual(dw.enter_yaw, 0.0, places=3)
+
+        matcher = MapScanMatcher(MAP_YAML)
+        if matcher.ready:
+            self.assertTrue(matcher.is_free_world(dw.inside_x, dw.inside_y))
+            self.assertTrue(matcher.is_free_world(dw.outside_x, dw.outside_y))
+
+        # Same-side outside (kitchen -> hall): direct, no doorway waypoints
+        wps_same_out = plan_room_transit_waypoints(
+            self.rooms['hall'],
+            _safe_snapshot(current_room='kitchen', pose_x=-2.80, pose_y=-2.20),
+            doorways,
+        )
+        self.assertEqual(len(wps_same_out), 1)
+        self.assertIsNone(wps_same_out[0].transit_label)
+
+        # Same-side inside (study -> study): direct, no doorway waypoints
+        wps_same_in = plan_room_transit_waypoints(
+            self.rooms['study'],
+            _safe_snapshot(current_room='study', pose_x=1.75, pose_y=0.70),
+            doorways,
+        )
+        self.assertEqual(len(wps_same_in), 1)
+
+        # Patrol Study -> Kitchen -> Study exercises BOTH exit and enter straight crossings
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            doorways=doorways,
+            patrol_dwell_sec=0.0,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        dispatched_targets = []
+        snap_in_study = _safe_snapshot(current_room='study', pose_x=1.78, pose_y=0.68)
+        dec = guard.request_patrol('kitchen,study', snap_in_study)
+        self.assertTrue(dec.accepted)
+        dispatched_targets.append((dec.target.x, dec.target.y, dec.target.transit_label))
+        seq = dec.seq
+
+        # 1. Reach Study-side approach -> automatically dispatches straight cross to Hallway side
+        act1 = guard.on_result(seq, 'succeeded', snap_in_study)
+        self.assertEqual(act1.action, 'dispatch')
+        self.assertEqual(guard.state, 'navigating')
+        dispatched_targets.append((act1.target.x, act1.target.y, act1.target.transit_label))
+        seq = act1.seq
+
+        # 2. Cross doorway -> automatically dispatches final kitchen pose
+        act2 = guard.on_result(seq, 'succeeded', _safe_snapshot(current_room='hallway', pose_x=-0.35, pose_y=-0.10))
+        self.assertEqual(act2.action, 'dispatch')
+        self.assertEqual(guard.state, 'navigating')
+        dispatched_targets.append((act2.target.x, act2.target.y, act2.target.transit_label))
+        seq = act2.seq
+
+        # 3. Arrive at kitchen -> immediately starts Study return with Hallway-side approach!
+        snap_in_kitchen = _safe_snapshot(current_room='kitchen', pose_x=-2.80, pose_y=-2.20)
+        act3 = guard.on_result(seq, 'succeeded', snap_in_kitchen)
+        self.assertEqual(act3.action, 'dispatch')
+        dispatched_targets.append((act3.target.x, act3.target.y, act3.target.transit_label))
+        seq = act3.seq
+
+        # 4. Hallway-side approach -> straight cross into Study -> Study final center
+        act4 = guard.on_result(seq, 'succeeded', _safe_snapshot(current_room='hallway', pose_x=-0.35, pose_y=-0.10))
+        dispatched_targets.append((act4.target.x, act4.target.y, act4.target.transit_label))
+        seq = act4.seq
+
+        act5 = guard.on_result(seq, 'succeeded', _safe_snapshot(current_room='study', pose_x=0.75, pose_y=-0.10))
+        dispatched_targets.append((act5.target.x, act5.target.y, act5.target.transit_label))
+        seq = act5.seq
+
+        act6 = guard.on_result(seq, 'succeeded', _safe_snapshot(current_room='study', pose_x=2.00, pose_y=0.60))
+        self.assertEqual(act6.action, 'none')
+        self.assertFalse(guard.patrol_active)
+        self.assertEqual(guard.state, 'arrived')
+        self.assertEqual(guard.reason, 'patrol_complete')
+
+        self.assertEqual(
+            dispatched_targets,
+            [
+                (0.75, -0.10, 'doorway_approach:study_door'),
+                (-0.35, -0.10, 'doorway_cross:study_door'),
+                (-2.80, -2.20, None),
+                (-0.35, -0.10, 'doorway_approach:study_door'),
+                (0.75, -0.10, 'doorway_cross:study_door'),
+                (2.00, 0.60, None),
+            ],
+        )
+
+    def test_single_go_room_also_uses_straight_doorway_crossing_and_stop_clears_queue(self):
+        doorways = load_doorways_config(ROOMS_YAML)
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            doorways=doorways,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        snap_in_study = _safe_snapshot(current_room='study', pose_x=1.80, pose_y=0.60)
+        dec = guard.request_room('hallway', snap_in_study)
+        self.assertTrue(dec.accepted)
+        self.assertEqual(dec.target.transit_label, 'doorway_approach:study_door')
+
+        act1 = guard.on_result(dec.seq, 'succeeded', snap_in_study)
+        self.assertEqual(act1.action, 'dispatch')
+        self.assertEqual(act1.target.transit_label, 'doorway_cross:study_door')
+
+        # /rumi/stop mid-crossing clears pending waypoints immediately
+        stop = guard.request_stop()
+        self.assertTrue(stop.had_active_goal)
+        self.assertEqual(guard.state, 'cancelled')
+        self.assertEqual(guard._pending_waypoints, [])
 
 
 if __name__ == '__main__':

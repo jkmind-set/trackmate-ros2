@@ -38,3 +38,16 @@ aliases:
   home: hallway
   origin: hallway
   start: hallway
+
+# Straight-crossing doorway transit corridors (align perpendicular before crossing low threshold strips).
+# Measured on house.pgm: y=-0.10 gives 0.42-0.49m wall clearance from x=-0.45 to x=+0.80.
+doorways:
+  study_door:
+    room: study
+    inside:
+      x: 0.75
+      y: -0.10
+    outside:
+      x: -0.35
+      y: -0.10
+    inside_min_x: 0.55
