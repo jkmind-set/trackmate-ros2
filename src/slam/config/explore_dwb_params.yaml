@@ -53,7 +53,7 @@ controller_server:
       critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
       BaseObstacle.scale: 0.05
       PathAlign.scale: 24.0
-      PathAlign.forward_point_distance: 0.15
+      PathAlign.forward_point_distance: 0.25
       GoalAlign.scale: 16.0
       GoalAlign.forward_point_distance: 0.15
       PathDist.scale: 32.0

@@ -2137,7 +2137,9 @@ def main(args=None) -> None:
         def _publish_initial_pose(self, x: float, y: float, yaw: float) -> None:
             msg = PoseWithCovarianceStamped()
             msg.header.frame_id = 'map'
-            msg.header.stamp = self.get_clock().now().to_msg()
+            # Zero timestamp tells AMCL to use the latest available TF (avoids future-extrapolation drops).
+            msg.header.stamp.sec = 0
+            msg.header.stamp.nanosec = 0
             msg.pose.pose.position.x = float(x)
             msg.pose.pose.position.y = float(y)
             msg.pose.pose.orientation.z = math.sin(yaw * 0.5)
@@ -2294,7 +2296,7 @@ def main(args=None) -> None:
             if clear_costmaps:
                 self._clear_nav2_costmaps()
 
-            eff_settle = max(settle_sec, 0.40 if (relocalized_pose is not None or clear_costmaps) else settle_sec)
+            eff_settle = max(settle_sec, 0.50 if (relocalized_pose is not None or clear_costmaps) else settle_sec)
             if cancel_future is None and relocalized_pose is None and not clear_costmaps:
                 self._dispatch_nav2_goal(target, seq)
                 return

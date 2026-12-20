@@ -473,6 +473,38 @@ class ScanMatchGuardTests(unittest.TestCase):
         self.assertTrue(matcher.is_free_world(2.00, 0.60))
         self.assertFalse(matcher.is_free_world(-50.0, -50.0))
 
+    def test_initialpose_publishers_use_zero_timestamp(self):
+        """Regression (20 Dec): /initialpose must use zero timestamp so AMCL never drops on TF skew."""
+        for fname in ('rumi_room_nav_guard.py', 'trackmate_api.py'):
+            fpath = os.path.join(SLAM_DIR, fname)
+            with open(fpath, 'r', encoding='utf-8') as f:
+                src = f.read()
+            start = src.index('def _publish_initial_pose(')
+            snippet = src[start:start + 500]
+            self.assertIn('msg.header.stamp.sec = 0', snippet, fname)
+            self.assertIn('msg.header.stamp.nanosec = 0', snippet, fname)
+            self.assertNotIn('self.get_clock().now().to_msg()', snippet, fname)
+
+    def test_nav2_doorway_inflation_and_dwb_tuning_invariants(self):
+        """Verify safe doorway inflation tuning preserves physical robot_radius."""
+        import yaml
+
+        cfg_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'config'))
+        with open(os.path.join(cfg_dir, 'explore_nav2_params.yaml'), 'r', encoding='utf-8') as f:
+            nav2 = yaml.safe_load(f)
+        for cm_name in ('local_costmap', 'global_costmap'):
+            params = nav2[cm_name][cm_name]['ros__parameters']
+            self.assertAlmostEqual(params['robot_radius'], 0.155, places=3)
+            infl = params['inflation_layer']
+            self.assertAlmostEqual(infl['inflation_radius'], 0.20, places=3)
+            self.assertGreater(infl['inflation_radius'], params['robot_radius'])
+            self.assertAlmostEqual(infl['cost_scaling_factor'], 8.0, places=3)
+
+        with open(os.path.join(cfg_dir, 'explore_dwb_params.yaml'), 'r', encoding='utf-8') as f:
+            dwb = yaml.safe_load(f)
+        fp = dwb['controller_server']['ros__parameters']['FollowPath']
+        self.assertAlmostEqual(fp['PathAlign.forward_point_distance'], 0.25, places=3)
+
 
 if __name__ == '__main__':
     unittest.main()

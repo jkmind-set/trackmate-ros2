@@ -1087,7 +1087,9 @@ class TrackMateApiNode(Node):
     def _publish_initial_pose(self, x: float, y: float, yaw: float) -> None:
         msg = PoseWithCovarianceStamped()
         msg.header.frame_id = self.frame_id
-        msg.header.stamp = self.get_clock().now().to_msg()
+        # Zero timestamp tells AMCL to use the latest available TF (avoids future-extrapolation drops).
+        msg.header.stamp.sec = 0
+        msg.header.stamp.nanosec = 0
         msg.pose.pose.position.x = float(x)
         msg.pose.pose.position.y = float(y)
         msg.pose.pose.orientation.z = math.sin(yaw * 0.5)
