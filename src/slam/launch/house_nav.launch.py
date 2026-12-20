@@ -80,6 +80,7 @@ def launch_setup(context):
 
     map_yaml = os.path.join(slam_package_path, 'maps', f'{map_name}.yaml')
     rooms_yaml = os.path.join(slam_package_path, 'maps', 'house_rooms.yaml')
+    patrol_policy_yaml = os.path.join(slam_package_path, 'config/rumi_patrol_policy.yaml')
     nav2_params_file = os.path.join(slam_package_path, 'config/explore_nav2_params.yaml')
     dwb_params_file = os.path.join(slam_package_path, 'config/explore_dwb_params.yaml')
 
@@ -292,6 +293,7 @@ def launch_setup(context):
             output='screen',
             parameters=[{
                 'rooms_yaml': rooms_yaml,
+                'patrol_policy_yaml': patrol_policy_yaml,
                 'api_status_url': f'http://127.0.0.1:{api_port}/api/status',
                 'battery_stale_sec': 15.0,
                 'status_stale_sec': 15.0,
@@ -299,8 +301,10 @@ def launch_setup(context):
                 'patrol_dwell_sec': patrol_dwell_sec,
                 'patrol_retry_wait_sec': 30.0,
                 'patrol_no_progress_sec': 30.0,
-                'patrol_min_start_pct': 35,
-                'patrol_abort_pct': 25,
+                'patrol_leg_timeout_sec': 90.0,
+                'patrol_min_start_pct': 40,
+                'patrol_abort_pct': 20,
+                'patrol_auto_enabled': False,
                 'patrol_lookaround': patrol_lookaround.lower() == 'true',
                 'patrol_lookaround_dwell_sec': patrol_lookaround_dwell_sec,
                 'patrol_lookaround_steps': 4,

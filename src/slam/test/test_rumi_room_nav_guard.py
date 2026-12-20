@@ -8,6 +8,8 @@ no-progress stall handling, and `/rumi/nav_status` payload invariants.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import json
 import os
 import sys
 import unittest
@@ -16,11 +18,17 @@ SLAM_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'slam')
 ROOMS_YAML = os.path.abspath(
     os.path.join(os.path.dirname(__file__), '..', 'maps', 'house_rooms.yaml')
 )
+POLICY_YAML = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), '..', 'config', 'rumi_patrol_policy.yaml')
+)
 sys.path.insert(0, SLAM_DIR)
 
 from rumi_room_nav_guard import (
     CAMERA_SNAPSHOT_PATH,
     CHARGING_CV_RAIL_MV,
+    DEFAULT_PATROL_LEG_TIMEOUT_SEC,
+    DEFAULT_PATROL_NO_PROGRESS_SEC,
+    DEFAULT_PEOPLE_ANNOUNCEMENT,
     GO_ROOM_TOPIC,
     LOOKAROUND_CMD_VEL_TOPIC,
     MAX_LOOKAROUND_ANGULAR_Z,
@@ -29,11 +37,15 @@ from rumi_room_nav_guard import (
     STOP_CMD_VEL_TOPIC,
     STOP_TOPIC,
     VALID_NAV_STATES,
+    LogOnlyPeopleAnnouncer,
+    PatrolPolicyConfig,
     PatrolTickAction,
+    PeopleAnnouncer,
     RumiRoomNavGuardState,
     SafetySnapshot,
     TiltController,
     check_charging_safety,
+    load_patrol_policy_config,
     load_rooms_config,
 )
 
@@ -270,8 +282,9 @@ class RumiPatrolTests(unittest.TestCase):
             patrol_dwell_sec=20.0,
             patrol_retry_wait_sec=30.0,
             patrol_no_progress_sec=30.0,
-            patrol_min_start_pct=35,
-            patrol_abort_pct=25,
+            patrol_leg_timeout_sec=90.0,
+            patrol_min_start_pct=40,
+            patrol_abort_pct=20,
             clock=self.clock,
             mono_clock=self.clock,
         )
@@ -382,8 +395,8 @@ class RumiPatrolTests(unittest.TestCase):
         self.assertFalse(self.guard.patrol_active)
         self.assertEqual(self.guard.state, 'cancelled')
 
-    def test_patrol_start_refused_below_35_pct_and_when_charging(self):
-        for pct in (34, 20, 15, None):
+    def test_patrol_start_refused_below_40_pct_and_when_charging(self):
+        for pct in (39, 34, 20, 15, None):
             with self.subTest(pct=pct):
                 snap = _safe_snapshot(pct=pct)
                 dec = self.nav.send_patrol('kitchen,study', snap)
@@ -405,19 +418,25 @@ class RumiPatrolTests(unittest.TestCase):
         self.assertEqual(dec_chg.reason, 'charging')
         self.assertEqual(self.nav.dispatched, [])
 
-        # Exactly 35% unplugged is allowed
-        ok_35 = _safe_snapshot(pct=35)
-        dec_ok = self.nav.send_patrol('kitchen,study', ok_35)
+        # Exactly 40% unplugged is allowed
+        ok_40 = _safe_snapshot(pct=40)
+        dec_ok = self.nav.send_patrol('kitchen,study', ok_40)
         self.assertTrue(dec_ok.accepted)
         self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen'])
 
-    def test_patrol_battery_abort_below_25_returns_to_study(self):
-        safe = _safe_snapshot(pct=40, current_room='study')
+    def test_patrol_battery_abort_at_or_below_20_returns_to_study(self):
+        safe = _safe_snapshot(pct=45, current_room='study')
         self.nav.send_patrol('kitchen,hall,portico', safe)
-        self.nav.complete_active('succeeded', _safe_snapshot(pct=30, current_room='kitchen'))
+        self.nav.complete_active('succeeded', _safe_snapshot(pct=25, current_room='kitchen'))
 
-        # Battery drops to 24% while dwelling in kitchen -> abort remaining rooms, return to study!
-        low_snap = _safe_snapshot(pct=24, mv=7280, current_room='kitchen')
+        # At 21% -> still above abort threshold, continues dwelling without aborting
+        ok_21 = _safe_snapshot(pct=21, mv=7230, current_room='kitchen')
+        self.nav.tick_for(1.0, ok_21)
+        self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen'])
+        self.assertEqual(self.guard.reason, 'patrol_dwelling')
+
+        # Battery drops to exactly 20% while dwelling in kitchen -> abort remaining rooms, return to study!
+        low_snap = _safe_snapshot(pct=20, mv=7200, current_room='kitchen')
         self.nav.tick_for(1.0, low_snap)
 
         self.assertEqual([r for _, r in self.nav.dispatched], ['kitchen', 'study'])
@@ -428,17 +447,17 @@ class RumiPatrolTests(unittest.TestCase):
         self.assertEqual(status['reason'], 'battery_abort_return_study')
 
         # Arrives back at study -> patrol ends cleanly without dwelling or continuing
-        self.nav.complete_active('succeeded', _safe_snapshot(pct=23, mv=7250, current_room='study'))
+        self.nav.complete_active('succeeded', _safe_snapshot(pct=19, mv=7180, current_room='study'))
         self.assertFalse(self.guard.patrol_active)
         self.assertEqual(self.guard.state, 'arrived')
         self.assertEqual(self.guard.room, 'study')
         self.assertEqual(self.guard.reason, 'battery_abort_return_study')
 
     def test_patrol_battery_abort_when_already_in_study_just_stops(self):
-        safe = _safe_snapshot(pct=40, current_room='study')
+        safe = _safe_snapshot(pct=45, current_room='study')
         self.nav.send_patrol('kitchen,hall', safe)
-        # Before leaving study, battery drops to 24% while still physically in study
-        low_in_study = _safe_snapshot(pct=24, mv=7280, current_room='study')
+        # Before leaving study, battery drops to 20% while still physically in study
+        low_in_study = _safe_snapshot(pct=20, mv=7200, current_room='study')
         self.nav.tick_for(1.0, low_in_study)
 
         # Must cancel active goal, publish zero, NOT dispatch a redundant study goal
@@ -723,7 +742,7 @@ class RumiLookAroundTests(unittest.TestCase):
         self.assertFalse(guard.build_status_payload(safe)['lookaround']['active'])
         self.assertEqual(tilt.current_tilt_deg(), 0.0)
 
-        # Case B: battery < 25% mid-rotation -> zeroes turn, resets tilt, returns to study
+        # Case B: battery <= 20% mid-rotation -> zeroes turn, resets tilt, returns to study
         dec2 = guard.request_patrol('kitchen,hall', safe)
         guard.on_result(dec2.seq, 'succeeded', safe)
         for _ in range(3):
@@ -731,7 +750,7 @@ class RumiLookAroundTests(unittest.TestCase):
             act2 = guard.tick(safe, current_yaw_rad=0.0)
         self.assertEqual(act2.action, 'lookaround_turn')
 
-        low_batt = _safe_snapshot(pct=24, mv=7280, current_room='kitchen')
+        low_batt = _safe_snapshot(pct=20, mv=7200, current_room='kitchen')
         self.clock.advance(0.2)
         abort_act = guard.tick(low_batt, current_yaw_rad=0.1)
         self.assertEqual(abort_act.action, 'dispatch')
@@ -819,6 +838,287 @@ class RumiLookAroundTests(unittest.TestCase):
         self.assertFalse(guard.patrol_active)
         self.assertEqual(guard.state, 'failed')
         self.assertFalse(guard.build_status_payload(degraded)['lookaround_active'])
+
+
+class FailingPeopleAnnouncer(PeopleAnnouncer):
+    name = 'failing'
+
+    def announce(self, text: str, *, room: str | None = None, context: str = 'people_present') -> bool:
+        raise RuntimeError('TTS audio backend offline')
+
+
+class RumiPatrolPolicyTests(unittest.TestCase):
+    SGT = timezone(timedelta(hours=8))
+
+    def setUp(self) -> None:
+        # Default wall clock: 2026-12-20 14:00:00 SGT (inside 07:00-23:59 SGT)
+        self.sgt_1400 = datetime(2026, 12, 20, 14, 0, 0, tzinfo=self.SGT).timestamp()
+        self.clock = FakeClock(start=self.sgt_1400)
+        _, self.rooms, self.aliases = load_rooms_config(ROOMS_YAML)
+
+    def test_yaml_policy_defaults_match_step4_rules(self):
+        cfg = load_patrol_policy_config(POLICY_YAML)
+        self.assertFalse(cfg.auto_patrol_enabled)
+        self.assertEqual(cfg.start_battery_pct, 40)
+        self.assertEqual(cfg.abort_battery_pct, 20)
+        self.assertEqual(cfg.min_interval_sec, 10800.0)
+        self.assertEqual(cfg.allowed_hours_start, '07:00')
+        self.assertEqual(cfg.allowed_hours_end, '23:59')
+        self.assertEqual(cfg.timezone_name, 'Asia/Singapore')
+        self.assertEqual(cfg.allowed_rooms, ())
+        self.assertEqual(cfg.leg_timeout_sec, DEFAULT_PATROL_LEG_TIMEOUT_SEC)
+        self.assertEqual(cfg.no_progress_sec, DEFAULT_PATROL_NO_PROGRESS_SEC)
+        self.assertEqual(cfg.people_present_announcement, DEFAULT_PEOPLE_ANNOUNCEMENT)
+
+    def test_self_initiated_refused_when_auto_disabled_and_nav_status_policy_field(self):
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            policy=load_patrol_policy_config(POLICY_YAML),
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        nav = MockNav2Driver(guard, self.clock)
+        safe = _safe_snapshot(pct=80)
+
+        # nav_status exposes required Step 4 policy object
+        st = guard.build_status_payload(safe)
+        pol = st['policy']
+        self.assertIn('allowed_now', pol)
+        self.assertIn('reason', pol)
+        self.assertIn('next_allowed_at', pol)
+        self.assertIn('auto_patrol_enabled', pol)
+        self.assertFalse(pol['allowed_now'])
+        self.assertEqual(pol['reason'], 'auto_patrol_disabled')
+        self.assertIsNone(pol['next_allowed_at'])
+        self.assertFalse(pol['auto_patrol_enabled'])
+        self.assertTrue(pol['manual_allowed_now'])
+
+        # JSON self_initiated payload refused with zero motion
+        payload = json.dumps({'rooms': 'kitchen,study', 'source': 'self_initiated'})
+        dec = nav.send_patrol(payload, safe)
+        self.assertFalse(dec.accepted)
+        self.assertEqual(dec.reason, 'auto_patrol_disabled')
+        self.assertEqual(nav.dispatched, [])
+        self.assertFalse(guard.patrol_active)
+        self.assertEqual(guard.state, 'failed')
+        self.assertEqual(guard.reason, 'auto_patrol_disabled')
+
+    def test_self_initiated_hours_refusal_and_allowed_edges_sgt(self):
+        policy = PatrolPolicyConfig(
+            auto_patrol_enabled=True,
+            start_battery_pct=40,
+            abort_battery_pct=20,
+            min_interval_sec=10800.0,
+            allowed_hours_start='07:00',
+            allowed_hours_end='23:59',
+            timezone_name='Asia/Singapore',
+        )
+        # 03:15 SGT -> outside allowed hours -> refused with next_allowed_at = 07:00 SGT
+        t_0315 = datetime(2026, 12, 20, 3, 15, 0, tzinfo=self.SGT).timestamp()
+        clock = FakeClock(start=t_0315)
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            policy=policy,
+            clock=clock,
+            mono_clock=clock,
+        )
+        nav = MockNav2Driver(guard, clock)
+        safe = _safe_snapshot(pct=80)
+
+        st = guard.build_status_payload(safe)
+        self.assertFalse(st['policy']['allowed_now'])
+        self.assertEqual(st['policy']['reason'], 'outside_patrol_hours')
+        self.assertEqual(st['policy']['next_allowed_at'], '2026-12-20T07:00:00+08:00')
+
+        dec = nav.send_patrol(json.dumps({'rooms': ['kitchen', 'study'], 'source': 'self_initiated'}), safe)
+        self.assertFalse(dec.accepted)
+        self.assertEqual(dec.reason, 'outside_patrol_hours')
+        self.assertEqual(nav.dispatched, [])
+
+        # Advance to 07:00 SGT -> allowed!
+        clock.now = datetime(2026, 12, 20, 7, 0, 0, tzinfo=self.SGT).timestamp()
+        st_open = guard.build_status_payload(safe)
+        self.assertTrue(st_open['policy']['allowed_now'])
+        self.assertEqual(st_open['policy']['reason'], 'ok')
+        self.assertIsNone(st_open['policy']['next_allowed_at'])
+
+        # 23:59:30 SGT -> still allowed!
+        clock.now = datetime(2026, 12, 20, 23, 59, 30, tzinfo=self.SGT).timestamp()
+        self.assertTrue(guard.build_status_payload(safe)['policy']['allowed_now'])
+
+    def test_self_initiated_frequency_refusal_and_recovery_after_3h(self):
+        policy = PatrolPolicyConfig(
+            auto_patrol_enabled=True,
+            min_interval_sec=10800.0,  # 3 hours
+            allowed_hours_start='07:00',
+            allowed_hours_end='23:59',
+            timezone_name='Asia/Singapore',
+        )
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            policy=policy,
+            patrol_dwell_sec=0.0,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        nav = MockNav2Driver(guard, self.clock)
+        safe = _safe_snapshot(pct=80)
+
+        # First self-initiated patrol at 14:00 SGT succeeds
+        req = json.dumps({'rooms': 'bedroom,study', 'source': 'self_initiated'})
+        dec1 = nav.send_patrol(req, safe)
+        self.assertTrue(dec1.accepted)
+        self.assertEqual(guard.patrol_source, 'self_initiated')
+        nav.complete_active('succeeded', safe)
+        nav.complete_active('succeeded', safe)
+        self.assertFalse(guard.patrol_active)
+
+        # 1 hour later (15:00 SGT) -> refused due to 3h frequency limit; next_allowed_at = 17:00 SGT
+        self.clock.advance(3600.0)
+        st_wait = guard.build_status_payload(safe)
+        self.assertFalse(st_wait['policy']['allowed_now'])
+        self.assertEqual(st_wait['policy']['reason'], 'patrol_interval_active')
+        self.assertEqual(st_wait['policy']['next_allowed_at'], '2026-12-20T17:00:00+08:00')
+
+        dec2 = nav.send_patrol(req, safe)
+        self.assertFalse(dec2.accepted)
+        self.assertEqual(dec2.reason, 'patrol_interval_active')
+        self.assertEqual(len(nav.dispatched), 2)  # zero new dispatch
+
+        # 2 more hours later (17:00 SGT, total 3h elapsed) -> allowed again!
+        self.clock.advance(7200.0)
+        dec3 = nav.send_patrol(req, safe)
+        self.assertTrue(dec3.accepted)
+        self.assertEqual(nav.dispatched[-1][1], 'bedroom')
+
+    def test_manual_patrol_exempt_from_hours_frequency_and_auto_disabled_but_not_battery_or_charging(self):
+        # 02:30 SGT, auto_patrol_enabled=False, min_interval_sec=3h
+        t_0230 = datetime(2026, 12, 20, 2, 30, 0, tzinfo=self.SGT).timestamp()
+        clock = FakeClock(start=t_0230)
+        policy = PatrolPolicyConfig(
+            auto_patrol_enabled=False,
+            start_battery_pct=40,
+            abort_battery_pct=20,
+            min_interval_sec=10800.0,
+            allowed_hours_start='07:00',
+            allowed_hours_end='23:59',
+            timezone_name='Asia/Singapore',
+        )
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            policy=policy,
+            patrol_dwell_sec=0.0,
+            clock=clock,
+            mono_clock=clock,
+        )
+        nav = MockNav2Driver(guard, clock)
+
+        # Manual patrol at 39% -> REFUSED (battery guard NOT exempted)
+        dec_low = nav.send_patrol('bedroom,study', _safe_snapshot(pct=39))
+        self.assertFalse(dec_low.accepted)
+        self.assertEqual(dec_low.reason, 'battery_below_patrol_start_threshold')
+        self.assertEqual(nav.dispatched, [])
+
+        # Manual patrol while charging at 85% -> REFUSED (charging guard NOT exempted)
+        chg = SafetySnapshot(status_known=True, charging=True, battery_mv=8200, battery_pct=85, battery_stale=False)
+        dec_chg = nav.send_patrol('bedroom,study', chg)
+        self.assertFalse(dec_chg.accepted)
+        self.assertEqual(dec_chg.reason, 'charging')
+        self.assertEqual(nav.dispatched, [])
+
+        # Manual plain string at 02:30 SGT with 40% unplugged -> PASSES (exempt from auto/hours/interval)
+        dec_ok1 = nav.send_patrol('bedroom', _safe_snapshot(pct=40))
+        self.assertTrue(dec_ok1.accepted)
+        self.assertEqual(guard.patrol_source, 'manual')
+        self.assertEqual(nav.dispatched, [(dec_ok1.seq, 'bedroom')])
+        nav.complete_active('succeeded', _safe_snapshot(pct=40))
+
+        # Immediate second manual patrol (JSON source=manual) 10s later at 02:30 SGT -> ALSO PASSES!
+        clock.advance(10.0)
+        dec_ok2 = nav.send_patrol(json.dumps({'rooms': 'kitchen,study', 'source': 'manual'}), _safe_snapshot(pct=55))
+        self.assertTrue(dec_ok2.accepted)
+        self.assertEqual(guard.patrol_source, 'manual')
+
+    def test_people_present_announcer_default_noop_and_non_blocking_on_failure(self):
+        # Default announcer is LogOnlyPeopleAnnouncer with exact Step 4 phrase
+        logged: list[str] = []
+        noop = LogOnlyPeopleAnnouncer(logger=logged.append)
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            people_announcer=noop,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        nav = MockNav2Driver(guard, self.clock)
+        safe = _safe_snapshot(pct=75)
+        nav.send_patrol('kitchen,study', safe)
+
+        # Trigger people-present announcement mid-navigation -> logs phrase, does NOT stop/cancel patrol
+        self.assertTrue(guard.notify_people_present())
+        self.assertEqual(len(noop.messages), 1)
+        self.assertEqual(noop.messages[0], ('kitchen', 'people_present', DEFAULT_PEOPLE_ANNOUNCEMENT))
+        self.assertEqual(len(logged), 1)
+        self.assertIn('I am just doing a routine task', logged[0])
+        self.assertTrue(guard.patrol_active)
+        self.assertEqual(guard.state, 'navigating')
+        self.assertEqual(nav.cancelled, [])
+
+        # Cooldown suppresses spam within 60s, allows again after 60s
+        self.clock.advance(10.0)
+        self.assertFalse(guard.notify_people_present())
+        self.clock.advance(55.0)
+        self.assertTrue(guard.notify_people_present())
+        self.assertEqual(guard.announcement_count, 2)
+
+        # Failing announcer exception is caught and NEVER blocks or aborts patrol
+        guard_fail = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            people_announcer=FailingPeopleAnnouncer(),
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        nav_fail = MockNav2Driver(guard_fail, self.clock)
+        nav_fail.send_patrol('kitchen,study', safe)
+        self.assertFalse(guard_fail.notify_people_present())
+        self.assertTrue(guard_fail.patrol_active)
+        self.assertEqual(guard_fail.state, 'navigating')
+        self.assertEqual(nav_fail.cancelled, [])
+
+    def test_per_leg_timeout_tuned_to_90s_while_keeping_30s_no_progress(self):
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            patrol_no_progress_sec=30.0,
+            patrol_leg_timeout_sec=90.0,
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        nav = MockNav2Driver(guard, self.clock)
+        safe = _safe_snapshot(pct=75, current_room='kitchen')
+        dec = nav.send_patrol('study', safe)
+
+        # Continuously moving leg crosses 65s (> old 60s, < new 90s) without cancellation
+        dist = 7.0
+        for _ in range(13):  # 65s total
+            dist -= 0.3
+            guard.on_feedback(dec.seq, dist)
+            nav.tick_for(5.0, safe)
+        self.assertEqual(nav.cancelled, [])
+        self.assertEqual(guard.state, 'navigating')
+
+        # Crossing 90s total leg duration cancels cleanly with leg_timeout and enters 30s retry wait
+        for _ in range(5):  # +25s = 90s total
+            dist = max(0.3, dist - 0.2)
+            guard.on_feedback(dec.seq, dist)
+            nav.tick_for(5.0, safe)
+        self.assertIn(dec.seq, nav.cancelled)
+        self.assertIn('patrol_retry_wait:leg_timeout', guard.reason)
 
 
 if __name__ == '__main__':

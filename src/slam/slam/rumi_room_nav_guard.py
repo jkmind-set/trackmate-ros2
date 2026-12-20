@@ -1,10 +1,11 @@
-"""Scoped, fail-closed Nav2 room-goal, patrol & look-around proxy for Rumi (Steps 1–3).
+"""Scoped, fail-closed Nav2 room-goal, patrol, look-around & policy proxy for Rumi (Steps 1–4).
 
 Topics (exposed over rosbridge ONLY when `enable_rumi_driving:=true`):
   - Input  `/rumi/go_room`    (`std_msgs/String`): single room validated against `house_rooms.yaml`
-  - Input  `/rumi/patrol`     (`std_msgs/String`): comma-separated rooms or `"all"`
+  - Input  `/rumi/patrol`     (`std_msgs/String`): plain room list / `"all"` (manual) or JSON
+                              `{"rooms": "...", "source": "manual"|"self_initiated"}`
   - Input  `/rumi/stop`       (`std_msgs/String`): cancel active goal/patrol/look-around and zero velocity
-  - Output `/rumi/nav_status` (`std_msgs/String`): JSON status (Steps 1–3, backward compatible)
+  - Output `/rumi/nav_status` (`std_msgs/String`): JSON status (Steps 1–4, backward compatible)
 
 Step 3 Look-Around:
   - On patrol arrival, executes a stepped 360° scan (default 4 × 90° headings with
@@ -15,18 +16,28 @@ Step 3 Look-Around:
   - Pluggable `TiltController` abstraction (default `FixedTiltController` at `0.0°`)
     lets future camera tilt hardware slot in with zero interface changes.
 
+Step 4 Patrol Policy:
+  - Server-side `rumi_patrol_policy` enforcement before accepting any patrol:
+    `auto_patrol_enabled=false` default, `start_battery_pct=40`, `abort_battery_pct=20`
+    (`<= 20%` aborts remaining rooms and returns to `study`), `min_interval_sec=10800` (3h),
+    `07:00-23:59` SGT allowed hours for future self-initiated patrols.
+  - Manual John-commanded patrols are exempt from `auto_patrol_enabled`, hours, and
+    frequency interval, but ALWAYS enforce fail-closed charging and battery guards.
+  - Bedroom is allowed (no room limits). Pluggable `PeopleAnnouncer` hook defaults to
+    log-only/no-op (`"I am just doing a routine task"`) and never blocks patrol on error.
+  - Per-leg timeout tuned to 90 s (keeping 30 s no-progress guard intact).
+
 Guardrails:
   - Fail-closed charging guard (shared by single goals, patrols, and look-around):
     refuses motion when charging, unknown, stale, or >= 8340 mV CV charging rail.
-  - Patrol battery guard: refuse start < 35%; mid-patrol < 25% aborts remaining rooms
-    and returns to `study` (or stops immediately if already in `study`).
-  - Skip-and-continue: failed/aborted or no-progress room waits 30 s, retries once,
-    then skips the room and continues the patrol.
+  - Skip-and-continue: failed/aborted, timed-out, or no-progress room waits 30 s,
+    retries once, then skips the room and continues the patrol.
   - Never touches, reads, or exposes TrackMate's HTTP master token.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -35,6 +46,11 @@ import time
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
 
 import yaml
 
@@ -47,6 +63,7 @@ STOP_CMD_VEL_TOPIC = 'cmd_vel'              # Audited clamped zero-stop path ONL
 CAMERA_SNAPSHOT_PATH = '/snapshot?topic=/ascamera/camera_publisher/rgb0/image'
 
 VALID_NAV_STATES = ('idle', 'navigating', 'arrived', 'failed', 'cancelled')
+VALID_PATROL_SOURCES = ('manual', 'self_initiated')
 PATROL_ALL_ORDER = ('kitchen', 'hall', 'portico', 'bedroom', 'hallway', 'study')
 RETURN_ROOM_NAME = 'study'
 
@@ -60,9 +77,18 @@ DEFAULT_CONTROL_HZ = 5.0
 DEFAULT_PATROL_DWELL_SEC = 20.0
 DEFAULT_PATROL_RETRY_WAIT_SEC = 30.0
 DEFAULT_PATROL_NO_PROGRESS_SEC = 30.0
+DEFAULT_PATROL_LEG_TIMEOUT_SEC = 90.0
 DEFAULT_PATROL_PROGRESS_MIN_M = 0.15
-DEFAULT_PATROL_MIN_START_PCT = 35
-DEFAULT_PATROL_ABORT_PCT = 25
+DEFAULT_PATROL_MIN_START_PCT = 40
+DEFAULT_PATROL_ABORT_PCT = 20
+
+DEFAULT_AUTO_PATROL_ENABLED = False
+DEFAULT_PATROL_MIN_INTERVAL_SEC = 10800.0  # 3 hours
+DEFAULT_PATROL_HOURS_START = '07:00'
+DEFAULT_PATROL_HOURS_END = '23:59'
+DEFAULT_PATROL_TIMEZONE = 'Asia/Singapore'
+DEFAULT_PEOPLE_ANNOUNCEMENT = 'I am just doing a routine task'
+DEFAULT_PEOPLE_ANNOUNCEMENT_COOLDOWN_SEC = 60.0
 
 DEFAULT_LOOKAROUND_ENABLED = False
 DEFAULT_LOOKAROUND_DWELL_SEC = 40.0
@@ -73,6 +99,151 @@ MAX_LOOKAROUND_ANGULAR_Z = 0.40       # Matches rumi_cmd_vel_guard hard cap
 DEFAULT_LOOKAROUND_TURN_MAX_SEC = 6.0
 DEFAULT_LOOKAROUND_MAX_UNCERTAINTY_M = 0.75  # Matches trackmate_api MAX_CONFIDENT_POSE_UNCERTAINTY
 LOOKAROUND_YAW_TOLERANCE_RAD = 0.05
+
+
+class PeopleAnnouncer:
+    """Pluggable people-present announcement hook (never blocks patrol)."""
+
+    name: str = 'base'
+
+    def announce(
+        self,
+        text: str,
+        *,
+        room: str | None = None,
+        context: str = 'people_present',
+    ) -> bool:
+        return True
+
+
+class LogOnlyPeopleAnnouncer(PeopleAnnouncer):
+    """Default log-only/no-op announcer until voice integration is explicitly approved."""
+
+    name: str = 'noop'
+
+    def __init__(self, logger: Callable[[str], None] | None = None) -> None:
+        self._logger = logger
+        self.messages: list[tuple[str | None, str, str]] = []
+
+    def announce(
+        self,
+        text: str,
+        *,
+        room: str | None = None,
+        context: str = 'people_present',
+    ) -> bool:
+        self.messages.append((room, context, text))
+        if self._logger is not None:
+            self._logger(
+                f'[people_announcer:noop] (room={room or "unknown"}, context={context}) "{text}"'
+            )
+        return True
+
+
+@dataclass(frozen=True)
+class PatrolPolicyConfig:
+    """Server-side patrol policy configuration (Step 4)."""
+
+    auto_patrol_enabled: bool = DEFAULT_AUTO_PATROL_ENABLED
+    start_battery_pct: int = DEFAULT_PATROL_MIN_START_PCT
+    abort_battery_pct: int = DEFAULT_PATROL_ABORT_PCT
+    min_interval_sec: float = DEFAULT_PATROL_MIN_INTERVAL_SEC
+    allowed_hours_start: str = DEFAULT_PATROL_HOURS_START
+    allowed_hours_end: str = DEFAULT_PATROL_HOURS_END
+    timezone_name: str = DEFAULT_PATROL_TIMEZONE
+    allowed_rooms: tuple[str, ...] = ()
+    leg_timeout_sec: float = DEFAULT_PATROL_LEG_TIMEOUT_SEC
+    no_progress_sec: float = DEFAULT_PATROL_NO_PROGRESS_SEC
+    people_present_announcement: str = DEFAULT_PEOPLE_ANNOUNCEMENT
+    people_announcement_cooldown_sec: float = DEFAULT_PEOPLE_ANNOUNCEMENT_COOLDOWN_SEC
+
+
+def _resolve_timezone(tz_name: str):
+    clean = str(tz_name or DEFAULT_PATROL_TIMEZONE).strip()
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo(clean)
+        except Exception:
+            pass
+    if clean in ('Asia/Singapore', 'SGT', 'UTC+8', '+08:00'):
+        return timezone(timedelta(hours=8))
+    return timezone.utc
+
+
+def _parse_hhmm(value: str, default: tuple[int, int]) -> tuple[int, int]:
+    try:
+        parts = str(value).strip().split(':')
+        if len(parts) != 2:
+            return default
+        hour = int(parts[0])
+        minute = int(parts[1])
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+    except Exception:
+        pass
+    return default
+
+
+def _is_within_allowed_hours(local_dt: datetime, start_hhmm: str, end_hhmm: str) -> bool:
+    sh, sm = _parse_hhmm(start_hhmm, (7, 0))
+    eh, em = _parse_hhmm(end_hhmm, (23, 59))
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+    cur_min = local_dt.hour * 60 + local_dt.minute
+    if start_min <= end_min:
+        return start_min <= cur_min <= end_min
+    return cur_min >= start_min or cur_min <= end_min
+
+
+def _next_allowed_window_open(local_dt: datetime, start_hhmm: str, end_hhmm: str) -> datetime:
+    if _is_within_allowed_hours(local_dt, start_hhmm, end_hhmm):
+        return local_dt
+    sh, sm = _parse_hhmm(start_hhmm, (7, 0))
+    eh, em = _parse_hhmm(end_hhmm, (23, 59))
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+    cur_min = local_dt.hour * 60 + local_dt.minute
+    base = local_dt.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    if start_min <= end_min:
+        if cur_min < start_min:
+            return base
+        return base + timedelta(days=1)
+    return base
+
+
+def load_patrol_policy_config(policy_yaml: str) -> PatrolPolicyConfig:
+    """Load `rumi_patrol_policy` from YAML with fail-safe Step 4 defaults."""
+    if not policy_yaml or not os.path.isfile(policy_yaml):
+        return PatrolPolicyConfig()
+    with open(policy_yaml, 'r', encoding='utf-8') as f:
+        raw = yaml.safe_load(f) or {}
+    cfg = raw.get('rumi_patrol_policy', raw) if isinstance(raw, dict) else {}
+    if not isinstance(cfg, dict):
+        return PatrolPolicyConfig()
+    raw_rooms = cfg.get('allowed_rooms') or []
+    allowed_rooms = tuple(
+        str(r).strip().lower() for r in raw_rooms if isinstance(r, str) and r.strip()
+    )
+    return PatrolPolicyConfig(
+        auto_patrol_enabled=bool(cfg.get('auto_patrol_enabled', DEFAULT_AUTO_PATROL_ENABLED)),
+        start_battery_pct=int(cfg.get('start_battery_pct', DEFAULT_PATROL_MIN_START_PCT)),
+        abort_battery_pct=int(cfg.get('abort_battery_pct', DEFAULT_PATROL_ABORT_PCT)),
+        min_interval_sec=max(0.0, float(cfg.get('min_interval_sec', DEFAULT_PATROL_MIN_INTERVAL_SEC))),
+        allowed_hours_start=str(cfg.get('allowed_hours_start', DEFAULT_PATROL_HOURS_START)).strip(),
+        allowed_hours_end=str(cfg.get('allowed_hours_end', DEFAULT_PATROL_HOURS_END)).strip(),
+        timezone_name=str(cfg.get('timezone', DEFAULT_PATROL_TIMEZONE)).strip() or DEFAULT_PATROL_TIMEZONE,
+        allowed_rooms=allowed_rooms,
+        leg_timeout_sec=max(10.0, float(cfg.get('leg_timeout_sec', DEFAULT_PATROL_LEG_TIMEOUT_SEC))),
+        no_progress_sec=max(1.0, float(cfg.get('no_progress_sec', DEFAULT_PATROL_NO_PROGRESS_SEC))),
+        people_present_announcement=str(
+            cfg.get('people_present_announcement', DEFAULT_PEOPLE_ANNOUNCEMENT)
+        ).strip()
+        or DEFAULT_PEOPLE_ANNOUNCEMENT,
+        people_announcement_cooldown_sec=max(
+            0.0,
+            float(cfg.get('people_announcement_cooldown_sec', DEFAULT_PEOPLE_ANNOUNCEMENT_COOLDOWN_SEC)),
+        ),
+    )
 
 
 class TiltController:
@@ -243,9 +414,12 @@ class RumiRoomNavGuardState:
         patrol_dwell_sec: float = DEFAULT_PATROL_DWELL_SEC,
         patrol_retry_wait_sec: float = DEFAULT_PATROL_RETRY_WAIT_SEC,
         patrol_no_progress_sec: float = DEFAULT_PATROL_NO_PROGRESS_SEC,
+        patrol_leg_timeout_sec: float = DEFAULT_PATROL_LEG_TIMEOUT_SEC,
         patrol_progress_min_m: float = DEFAULT_PATROL_PROGRESS_MIN_M,
-        patrol_min_start_pct: int = DEFAULT_PATROL_MIN_START_PCT,
-        patrol_abort_pct: int = DEFAULT_PATROL_ABORT_PCT,
+        patrol_min_start_pct: int | None = None,
+        patrol_abort_pct: int | None = None,
+        policy: PatrolPolicyConfig | None = None,
+        people_announcer: PeopleAnnouncer | None = None,
         lookaround_enabled: bool = DEFAULT_LOOKAROUND_ENABLED,
         lookaround_dwell_sec: float = DEFAULT_LOOKAROUND_DWELL_SEC,
         lookaround_steps: int = DEFAULT_LOOKAROUND_STEPS,
@@ -263,10 +437,58 @@ class RumiRoomNavGuardState:
         self.status_stale_sec = float(status_stale_sec)
         self.patrol_dwell_sec = max(0.0, float(patrol_dwell_sec))
         self.patrol_retry_wait_sec = max(0.0, float(patrol_retry_wait_sec))
-        self.patrol_no_progress_sec = max(1.0, float(patrol_no_progress_sec))
+
+        base_policy = policy if policy is not None else PatrolPolicyConfig()
+        eff_start_pct = (
+            int(patrol_min_start_pct)
+            if patrol_min_start_pct is not None
+            else int(base_policy.start_battery_pct)
+        )
+        eff_abort_pct = (
+            int(patrol_abort_pct)
+            if patrol_abort_pct is not None
+            else int(base_policy.abort_battery_pct)
+        )
+        eff_no_progress = max(
+            1.0,
+            float(
+                patrol_no_progress_sec
+                if policy is None or patrol_no_progress_sec != DEFAULT_PATROL_NO_PROGRESS_SEC
+                else base_policy.no_progress_sec
+            ),
+        )
+        eff_leg_timeout = max(
+            10.0,
+            float(
+                patrol_leg_timeout_sec
+                if policy is None or patrol_leg_timeout_sec != DEFAULT_PATROL_LEG_TIMEOUT_SEC
+                else base_policy.leg_timeout_sec
+            ),
+        )
+        self.policy = PatrolPolicyConfig(
+            auto_patrol_enabled=base_policy.auto_patrol_enabled,
+            start_battery_pct=eff_start_pct,
+            abort_battery_pct=eff_abort_pct,
+            min_interval_sec=max(0.0, float(base_policy.min_interval_sec)),
+            allowed_hours_start=base_policy.allowed_hours_start,
+            allowed_hours_end=base_policy.allowed_hours_end,
+            timezone_name=base_policy.timezone_name,
+            allowed_rooms=tuple(base_policy.allowed_rooms),
+            leg_timeout_sec=eff_leg_timeout,
+            no_progress_sec=eff_no_progress,
+            people_present_announcement=base_policy.people_present_announcement,
+            people_announcement_cooldown_sec=max(0.0, float(base_policy.people_announcement_cooldown_sec)),
+        )
+        self._policy_tz = _resolve_timezone(self.policy.timezone_name)
+        self.patrol_no_progress_sec = self.policy.no_progress_sec
+        self.patrol_leg_timeout_sec = self.policy.leg_timeout_sec
         self.patrol_progress_min_m = max(0.01, float(patrol_progress_min_m))
-        self.patrol_min_start_pct = int(patrol_min_start_pct)
-        self.patrol_abort_pct = int(patrol_abort_pct)
+        self.patrol_min_start_pct = self.policy.start_battery_pct
+        self.patrol_abort_pct = self.policy.abort_battery_pct
+        self.people_announcer: PeopleAnnouncer = (
+            people_announcer if people_announcer is not None else LogOnlyPeopleAnnouncer()
+        )
+
         self.lookaround_enabled = bool(lookaround_enabled)
         self.lookaround_dwell_sec = max(5.0, float(lookaround_dwell_sec))
         self.lookaround_steps = max(1, int(lookaround_steps))
@@ -285,8 +507,9 @@ class RumiRoomNavGuardState:
         self.distance_remaining: float | None = None
         self._seq: int = 0
 
-        # Step 2 patrol state
+        # Step 2/4 patrol & policy state
         self.patrol_active: bool = False
+        self.patrol_source: str | None = None
         self.patrol_rooms: list[str] = []
         self._patrol_idx: int = 0
         self.skipped_rooms: list[str] = []
@@ -298,6 +521,9 @@ class RumiRoomNavGuardState:
         self._best_distance: float | None = None
         self._last_progress_xy: tuple[float, float] | None = None
         self._last_progress_at: float | None = None
+        self._last_patrol_at: float | None = None
+        self._last_announcement_at: float | None = None
+        self.announcement_count: int = 0
 
         # Step 3 look-around state
         self._lookaround_plan: list[tuple[float, float]] = []
@@ -526,11 +752,195 @@ class RumiRoomNavGuardState:
             reason=self.reason,
         )
 
-    # ---------- Step 2 Patrol Primitive ----------
+    def parse_patrol_request(self, spec_raw: str) -> tuple[list[RoomTarget] | None, str, str]:
+        """Parse backward-compatible `/rumi/patrol` payload into `(targets, source, reason)`.
+
+        Plain string (`"kitchen,study"`, `"all"`) defaults to `source="manual"`.
+        JSON object (`{"rooms": "kitchen,study" | ["kitchen","study"], "source": "self_initiated"}`)
+        distinguishes manual vs self-initiated patrols.
+        """
+        raw = str(spec_raw or '').strip()
+        if not raw:
+            return None, 'manual', 'empty_patrol'
+
+        if raw.startswith('{'):
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                return None, 'manual', 'invalid_patrol_payload'
+            if not isinstance(obj, dict):
+                return None, 'manual', 'invalid_patrol_payload'
+
+            source = str(obj.get('source', 'manual') or 'manual').strip().lower()
+            if source not in VALID_PATROL_SOURCES:
+                return None, source, f'invalid_patrol_source:{source}'
+
+            rooms_val = obj.get('rooms')
+            if isinstance(rooms_val, list):
+                if not rooms_val or any(not isinstance(item, str) for item in rooms_val):
+                    return None, source, 'empty_patrol'
+                rooms_spec = ','.join(item.strip() for item in rooms_val)
+            elif isinstance(rooms_val, str):
+                rooms_spec = rooms_val
+            else:
+                return None, source, 'empty_patrol'
+
+            targets, parse_reason = self.parse_patrol_rooms(rooms_spec)
+            return targets, source, parse_reason
+
+        targets, parse_reason = self.parse_patrol_rooms(raw)
+        return targets, 'manual', parse_reason
+
+    def evaluate_patrol_policy(
+        self,
+        safety: SafetySnapshot,
+        *,
+        source: str = 'self_initiated',
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate server-side Step 4 patrol policy for `source` (`manual` or `self_initiated`).
+
+        Manual John-commanded patrols are exempt from `auto_patrol_enabled`, allowed hours,
+        and `min_interval_sec`, but ALWAYS enforce fail-closed charging and battery guards.
+        """
+        now_ts = float(self._clock()) if now_epoch is None else float(now_epoch)
+        src = str(source or 'self_initiated').strip().lower()
+        if src not in VALID_PATROL_SOURCES:
+            return {
+                'allowed_now': False,
+                'reason': f'invalid_patrol_source:{src}',
+                'next_allowed_at': None,
+                'auto_patrol_enabled': self.policy.auto_patrol_enabled,
+            }
+
+        # 1. Self-initiated master gate (disabled by default until dock charging works)
+        if src == 'self_initiated' and not self.policy.auto_patrol_enabled:
+            return {
+                'allowed_now': False,
+                'reason': 'auto_patrol_disabled',
+                'next_allowed_at': None,
+                'auto_patrol_enabled': False,
+            }
+
+        # 2. Fail-closed charging & telemetry guard (applies to ALL patrol sources)
+        allowed_chg, deny_reason = check_charging_safety(
+            safety,
+            battery_stale_sec=self.battery_stale_sec,
+            status_stale_sec=self.status_stale_sec,
+        )
+        if not allowed_chg:
+            return {
+                'allowed_now': False,
+                'reason': deny_reason,
+                'next_allowed_at': None,
+                'auto_patrol_enabled': self.policy.auto_patrol_enabled,
+            }
+
+        # 3. Patrol start battery threshold (>=40% default, fail-closed if unknown; applies to ALL sources)
+        if safety.battery_pct is None:
+            return {
+                'allowed_now': False,
+                'reason': 'battery_pct_unknown',
+                'next_allowed_at': None,
+                'auto_patrol_enabled': self.policy.auto_patrol_enabled,
+            }
+        if safety.battery_pct < self.policy.start_battery_pct:
+            return {
+                'allowed_now': False,
+                'reason': 'battery_below_patrol_start_threshold',
+                'next_allowed_at': None,
+                'auto_patrol_enabled': self.policy.auto_patrol_enabled,
+            }
+
+        # Manual John-commanded patrols are exempt from hours and frequency interval limits.
+        if src == 'manual':
+            return {
+                'allowed_now': True,
+                'reason': 'ok',
+                'next_allowed_at': None,
+                'auto_patrol_enabled': self.policy.auto_patrol_enabled,
+            }
+
+        # 4. Allowed hours check (default 07:00-23:59 SGT) for self-initiated patrols
+        local_now = datetime.fromtimestamp(now_ts, tz=self._policy_tz)
+        interval_ready_ts = (
+            (self._last_patrol_at + self.policy.min_interval_sec)
+            if (self._last_patrol_at is not None and self.policy.min_interval_sec > 0.0)
+            else None
+        )
+
+        if not _is_within_allowed_hours(
+            local_now, self.policy.allowed_hours_start, self.policy.allowed_hours_end
+        ):
+            next_open = _next_allowed_window_open(
+                local_now, self.policy.allowed_hours_start, self.policy.allowed_hours_end
+            )
+            if interval_ready_ts is not None and interval_ready_ts > next_open.timestamp():
+                ready_dt = datetime.fromtimestamp(interval_ready_ts, tz=self._policy_tz)
+                next_open = _next_allowed_window_open(
+                    ready_dt, self.policy.allowed_hours_start, self.policy.allowed_hours_end
+                )
+            return {
+                'allowed_now': False,
+                'reason': 'outside_patrol_hours',
+                'next_allowed_at': next_open.isoformat(timespec='seconds'),
+                'auto_patrol_enabled': self.policy.auto_patrol_enabled,
+            }
+
+        # 5. Frequency interval check (default 3h) for self-initiated patrols
+        if interval_ready_ts is not None and now_ts < interval_ready_ts:
+            ready_dt = datetime.fromtimestamp(interval_ready_ts, tz=self._policy_tz)
+            ready_dt = _next_allowed_window_open(
+                ready_dt, self.policy.allowed_hours_start, self.policy.allowed_hours_end
+            )
+            return {
+                'allowed_now': False,
+                'reason': 'patrol_interval_active',
+                'next_allowed_at': ready_dt.isoformat(timespec='seconds'),
+                'auto_patrol_enabled': self.policy.auto_patrol_enabled,
+            }
+
+        return {
+            'allowed_now': True,
+            'reason': 'ok',
+            'next_allowed_at': None,
+            'auto_patrol_enabled': self.policy.auto_patrol_enabled,
+        }
+
+    def notify_people_present(
+        self,
+        *,
+        room: str | None = None,
+        context: str = 'people_present',
+    ) -> bool:
+        """Non-blocking polite people-present announcement hook (never pauses or aborts patrol)."""
+        now = self._mono()
+        if (
+            self._last_announcement_at is not None
+            and (now - self._last_announcement_at) < self.policy.people_announcement_cooldown_sec
+        ):
+            return False
+        self._last_announcement_at = now
+        try:
+            ok = bool(
+                self.people_announcer.announce(
+                    self.policy.people_present_announcement,
+                    room=room or self.room,
+                    context=context,
+                )
+            )
+            if ok:
+                self.announcement_count += 1
+            return ok
+        except Exception:
+            # Announcement failure must NEVER block or interrupt patrol!
+            return False
+
+    # ---------- Step 2/4 Patrol Primitive ----------
 
     def request_patrol(self, spec_raw: str, safety: SafetySnapshot) -> RoomGoalDecision:
-        """Validate full room list, reuse fail-closed charging guard, check >=35% battery, start patrol."""
-        targets, parse_reason = self.parse_patrol_rooms(spec_raw)
+        """Validate room list & server-side Step 4 patrol policy; zero motion on refusal."""
+        targets, source, parse_reason = self.parse_patrol_request(spec_raw)
         if targets is None:
             if not self.is_navigating and not self.patrol_active:
                 self.state = 'failed'
@@ -545,42 +955,29 @@ class RumiRoomNavGuardState:
                 reason=parse_reason,
             )
 
-        # Reuse Step 1 fail-closed charging & battery telemetry guard (never duplicated)
-        allowed, deny_reason = check_charging_safety(
-            safety,
-            battery_stale_sec=self.battery_stale_sec,
-            status_stale_sec=self.status_stale_sec,
-        )
-        if not allowed:
-            if not self.is_navigating and not self.patrol_active:
-                self.state = 'failed'
-                self.room = targets[0].name
-                self.reason = deny_reason
-                self.distance_remaining = None
-            return RoomGoalDecision(
-                accepted=False,
-                seq=self._seq,
-                target=None,
-                cancel_previous=False,
-                reason=deny_reason,
-            )
+        # Optional room allowlist (empty by default -> all rooms including bedroom allowed)
+        if self.policy.allowed_rooms:
+            allowed_set = set(self.policy.allowed_rooms)
+            for t in targets:
+                if t.name not in allowed_set:
+                    deny = f'room_not_allowed_by_policy:{t.name}'
+                    if not self.is_navigating and not self.patrol_active:
+                        self.state = 'failed'
+                        self.room = t.name
+                        self.reason = deny
+                        self.distance_remaining = None
+                    return RoomGoalDecision(
+                        accepted=False,
+                        seq=self._seq,
+                        target=None,
+                        cancel_previous=False,
+                        reason=deny,
+                    )
 
-        # Patrol start battery threshold (fail-closed if pct unknown or < 35%)
-        if safety.battery_pct is None:
-            if not self.is_navigating and not self.patrol_active:
-                self.state = 'failed'
-                self.room = targets[0].name
-                self.reason = 'battery_pct_unknown'
-                self.distance_remaining = None
-            return RoomGoalDecision(
-                accepted=False,
-                seq=self._seq,
-                target=None,
-                cancel_previous=False,
-                reason='battery_pct_unknown',
-            )
-        if safety.battery_pct < self.patrol_min_start_pct:
-            deny = 'battery_below_patrol_start_threshold'
+        # Server-side Step 4 policy gate (charging + >=40% for all; auto/hours/interval for self_initiated)
+        policy_eval = self.evaluate_patrol_policy(safety, source=source)
+        if not policy_eval['allowed_now']:
+            deny = str(policy_eval['reason'])
             if not self.is_navigating and not self.patrol_active:
                 self.state = 'failed'
                 self.room = targets[0].name
@@ -596,11 +993,13 @@ class RumiRoomNavGuardState:
 
         replacing = self.has_active_goal or self.patrol_active
         self.patrol_active = True
+        self.patrol_source = source
         self.patrol_rooms = [t.name for t in targets]
         self._patrol_idx = 0
         self.skipped_rooms = []
         self._patrol_retry_count = 0
         self._patrol_succeeded_count = 0
+        self._last_patrol_at = float(self._clock())
         first_target = targets[0]
         act = self._start_patrol_leg(
             first_target,
@@ -701,6 +1100,7 @@ class RumiRoomNavGuardState:
         self._patrol_idx += 1
         if self._patrol_idx >= len(self.patrol_rooms):
             had_skips = bool(self.skipped_rooms)
+            self._last_patrol_at = float(self._clock())
             self._clear_patrol_state(keep_history=True)
             if self._patrol_succeeded_count > 0:
                 self.state = 'arrived'
@@ -711,7 +1111,7 @@ class RumiRoomNavGuardState:
             self.distance_remaining = 0.0 if self.state == 'arrived' else None
             return PatrolTickAction(action='none', status_changed=True, reason=self.reason)
 
-        # Before dispatching next room, check charging & <25% battery abort
+        # Before dispatching next room, check charging & <=20% battery abort
         if safety.charging is True:
             self._seq += 1
             self._clear_patrol_state(keep_history=True)
@@ -726,7 +1126,7 @@ class RumiRoomNavGuardState:
                 reason='charging',
             )
 
-        if safety.battery_pct is not None and safety.battery_pct < self.patrol_abort_pct:
+        if safety.battery_pct is not None and safety.battery_pct <= self.patrol_abort_pct:
             return self._trigger_battery_abort(safety)
 
         next_name = self.patrol_rooms[self._patrol_idx]
@@ -899,21 +1299,26 @@ class RumiRoomNavGuardState:
                 reason='charging',
             )
 
-        # 2. Mid-patrol battery abort (< 25%) -> return to study (or stop if already in study)
+        # 2. Mid-patrol battery abort (<= 20% default) -> return to study (or stop if already in study)
         if (
             self._patrol_phase != 'abort_study'
             and not (self._patrol_phase == 'retry_wait' and self.reason == 'battery_abort_return_study')
             and safety.battery_pct is not None
-            and safety.battery_pct < self.patrol_abort_pct
+            and safety.battery_pct <= self.patrol_abort_pct
         ):
             return self._trigger_battery_abort(safety)
 
-        # 3. No-progress stall check while navigating a patrol leg
-        if self._patrol_phase in ('navigating', 'abort_study') and self._last_progress_at is not None:
-            if (now - self._last_progress_at) >= self.patrol_no_progress_sec:
-                # Cancel the stalled Nav2 goal and run retry-once / skip-and-continue!
+        # 3. No-progress stall check (30s) & per-leg max timeout (90s) while navigating a patrol leg
+        if self._patrol_phase in ('navigating', 'abort_study'):
+            stall_reason: str | None = None
+            if self._last_progress_at is not None and (now - self._last_progress_at) >= self.patrol_no_progress_sec:
+                stall_reason = 'no_progress'
+            elif self._leg_started_at is not None and (now - self._leg_started_at) >= self.patrol_leg_timeout_sec:
+                stall_reason = 'leg_timeout'
+            if stall_reason is not None:
+                # Cancel the stalled/timed-out Nav2 goal and run retry-once / skip-and-continue!
                 self._seq += 1
-                next_act = self._handle_patrol_leg_failure('no_progress', safety)
+                next_act = self._handle_patrol_leg_failure(stall_reason, safety)
                 if next_act.action == 'dispatch':
                     return PatrolTickAction(
                         action='dispatch',
@@ -929,7 +1334,7 @@ class RumiRoomNavGuardState:
                     cancel_previous=True,
                     publish_zero=True,
                     status_changed=True,
-                    reason=next_act.reason or 'no_progress',
+                    reason=next_act.reason or stall_reason,
                 )
 
         # 4. Step 3 stepped 360° look-around (settle -> guarded angular pulses -> settle -> return yaw -> next room)
@@ -1182,6 +1587,9 @@ class RumiRoomNavGuardState:
             cur_step = None
             total_steps = self.lookaround_steps * max(1, len(self.tilt_controller.supported_tilts_deg))
 
+        auto_policy = self.evaluate_patrol_policy(safety, source='self_initiated')
+        manual_policy = self.evaluate_patrol_policy(safety, source='manual')
+
         return {
             # Step 1 fields (backward compatible)
             'state': self.state,
@@ -1196,6 +1604,7 @@ class RumiRoomNavGuardState:
             'timestamp': round(float(self._clock()), 3),
             # Step 2 patrol fields
             'patrol_active': self.patrol_active,
+            'patrol_source': self.patrol_source,
             'patrol_rooms': list(self.patrol_rooms),
             'patrol_index': self.patrol_index_str,
             'skipped_rooms': list(self.skipped_rooms),
@@ -1220,6 +1629,20 @@ class RumiRoomNavGuardState:
                 'snapshot_seq': self._lookaround_snapshot_seq,
                 'camera_url_path': CAMERA_SNAPSHOT_PATH,
             },
+            # Step 4 patrol policy status
+            'policy': {
+                'allowed_now': auto_policy['allowed_now'],
+                'reason': auto_policy['reason'],
+                'next_allowed_at': auto_policy['next_allowed_at'],
+                'auto_patrol_enabled': self.policy.auto_patrol_enabled,
+                'manual_allowed_now': manual_policy['allowed_now'],
+                'manual_reason': manual_policy['reason'],
+                'start_battery_pct': self.policy.start_battery_pct,
+                'abort_battery_pct': self.policy.abort_battery_pct,
+                'min_interval_sec': self.policy.min_interval_sec,
+                'allowed_hours': f'{self.policy.allowed_hours_start}-{self.policy.allowed_hours_end}',
+                'timezone': self.policy.timezone_name,
+            },
         }
 
 
@@ -1238,15 +1661,22 @@ def main(args=None) -> None:
         def __init__(self) -> None:
             super().__init__('rumi_room_nav_guard')
             self.declare_parameter('rooms_yaml', '/home/ubuntu/ros2_ws/src/slam/maps/house_rooms.yaml')
+            self.declare_parameter('patrol_policy_yaml', '/home/ubuntu/ros2_ws/src/slam/config/rumi_patrol_policy.yaml')
             self.declare_parameter('api_status_url', DEFAULT_API_STATUS_URL)
             self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
             self.declare_parameter('status_stale_sec', DEFAULT_STATUS_STALE_SEC)
             self.declare_parameter('status_heartbeat_sec', DEFAULT_STATUS_HEARTBEAT_SEC)
             self.declare_parameter('patrol_dwell_sec', DEFAULT_PATROL_DWELL_SEC)
             self.declare_parameter('patrol_retry_wait_sec', DEFAULT_PATROL_RETRY_WAIT_SEC)
-            self.declare_parameter('patrol_no_progress_sec', DEFAULT_PATROL_NO_PROGRESS_SEC)
-            self.declare_parameter('patrol_min_start_pct', DEFAULT_PATROL_MIN_START_PCT)
-            self.declare_parameter('patrol_abort_pct', DEFAULT_PATROL_ABORT_PCT)
+            self.declare_parameter('patrol_no_progress_sec', -1.0)
+            self.declare_parameter('patrol_leg_timeout_sec', -1.0)
+            self.declare_parameter('patrol_min_start_pct', -1)
+            self.declare_parameter('patrol_abort_pct', -1)
+            self.declare_parameter('patrol_auto_enabled', DEFAULT_AUTO_PATROL_ENABLED)
+            self.declare_parameter('patrol_min_interval_sec', -1.0)
+            self.declare_parameter('patrol_hours_start', '')
+            self.declare_parameter('patrol_hours_end', '')
+            self.declare_parameter('patrol_timezone', '')
             self.declare_parameter('patrol_lookaround', False)
             self.declare_parameter('patrol_lookaround_dwell_sec', DEFAULT_LOOKAROUND_DWELL_SEC)
             self.declare_parameter('patrol_lookaround_steps', DEFAULT_LOOKAROUND_STEPS)
@@ -1257,15 +1687,22 @@ def main(args=None) -> None:
             self.declare_parameter('control_hz', DEFAULT_CONTROL_HZ)
 
             rooms_yaml = str(self.get_parameter('rooms_yaml').value)
+            policy_yaml = str(self.get_parameter('patrol_policy_yaml').value)
             self.api_status_url = str(self.get_parameter('api_status_url').value).strip()
             self.battery_stale_sec = float(self.get_parameter('battery_stale_sec').value)
             self.status_stale_sec = float(self.get_parameter('status_stale_sec').value)
             heartbeat_sec = max(0.5, float(self.get_parameter('status_heartbeat_sec').value))
             patrol_dwell_sec = float(self.get_parameter('patrol_dwell_sec').value)
             patrol_retry_wait_sec = float(self.get_parameter('patrol_retry_wait_sec').value)
-            patrol_no_progress_sec = float(self.get_parameter('patrol_no_progress_sec').value)
-            patrol_min_start_pct = int(self.get_parameter('patrol_min_start_pct').value)
-            patrol_abort_pct = int(self.get_parameter('patrol_abort_pct').value)
+            raw_no_progress = float(self.get_parameter('patrol_no_progress_sec').value)
+            raw_leg_timeout = float(self.get_parameter('patrol_leg_timeout_sec').value)
+            raw_min_start = int(self.get_parameter('patrol_min_start_pct').value)
+            raw_abort_pct = int(self.get_parameter('patrol_abort_pct').value)
+            patrol_auto_enabled = bool(self.get_parameter('patrol_auto_enabled').value)
+            raw_min_interval = float(self.get_parameter('patrol_min_interval_sec').value)
+            patrol_hours_start = str(self.get_parameter('patrol_hours_start').value).strip()
+            patrol_hours_end = str(self.get_parameter('patrol_hours_end').value).strip()
+            patrol_timezone = str(self.get_parameter('patrol_timezone').value).strip()
             lookaround_enabled = bool(self.get_parameter('patrol_lookaround').value)
             lookaround_dwell_sec = float(self.get_parameter('patrol_lookaround_dwell_sec').value)
             lookaround_steps = int(self.get_parameter('patrol_lookaround_steps').value)
@@ -1274,6 +1711,24 @@ def main(args=None) -> None:
             lookaround_turn_max_sec = float(self.get_parameter('patrol_lookaround_turn_max_sec').value)
             lookaround_max_uncertainty_m = float(self.get_parameter('patrol_lookaround_max_uncertainty_m').value)
             control_hz = max(2.0, min(10.0, float(self.get_parameter('control_hz').value)))
+
+            yaml_policy = load_patrol_policy_config(policy_yaml)
+            patrol_no_progress_sec = raw_no_progress if raw_no_progress > 0.0 else yaml_policy.no_progress_sec
+            patrol_leg_timeout_sec = raw_leg_timeout if raw_leg_timeout > 0.0 else yaml_policy.leg_timeout_sec
+            eff_policy = PatrolPolicyConfig(
+                auto_patrol_enabled=bool(yaml_policy.auto_patrol_enabled or patrol_auto_enabled),
+                start_battery_pct=raw_min_start if raw_min_start >= 0 else yaml_policy.start_battery_pct,
+                abort_battery_pct=raw_abort_pct if raw_abort_pct >= 0 else yaml_policy.abort_battery_pct,
+                min_interval_sec=raw_min_interval if raw_min_interval >= 0.0 else yaml_policy.min_interval_sec,
+                allowed_hours_start=patrol_hours_start or yaml_policy.allowed_hours_start,
+                allowed_hours_end=patrol_hours_end or yaml_policy.allowed_hours_end,
+                timezone_name=patrol_timezone or yaml_policy.timezone_name,
+                allowed_rooms=yaml_policy.allowed_rooms,
+                leg_timeout_sec=patrol_leg_timeout_sec,
+                no_progress_sec=patrol_no_progress_sec,
+                people_present_announcement=yaml_policy.people_present_announcement,
+                people_announcement_cooldown_sec=yaml_policy.people_announcement_cooldown_sec,
+            )
 
             _, rooms, aliases = load_rooms_config(rooms_yaml)
             self.state = RumiRoomNavGuardState(
@@ -1284,8 +1739,9 @@ def main(args=None) -> None:
                 patrol_dwell_sec=patrol_dwell_sec,
                 patrol_retry_wait_sec=patrol_retry_wait_sec,
                 patrol_no_progress_sec=patrol_no_progress_sec,
-                patrol_min_start_pct=patrol_min_start_pct,
-                patrol_abort_pct=patrol_abort_pct,
+                patrol_leg_timeout_sec=patrol_leg_timeout_sec,
+                policy=eff_policy,
+                people_announcer=LogOnlyPeopleAnnouncer(logger=self.get_logger().info),
                 lookaround_enabled=lookaround_enabled,
                 lookaround_dwell_sec=lookaround_dwell_sec,
                 lookaround_steps=lookaround_steps,
@@ -1341,7 +1797,10 @@ def main(args=None) -> None:
             self.get_logger().info(
                 f'rumi_room_nav_guard active ({GO_ROOM_TOPIC}, {PATROL_TOPIC}, {STOP_TOPIC} -> {NAV_STATUS_TOPIC}, '
                 f'{len(rooms)} rooms, dwell={patrol_dwell_sec:.0f}s, retry_wait={patrol_retry_wait_sec:.0f}s, '
-                f'batt_guard={patrol_min_start_pct}%/{patrol_abort_pct}%, '
+                f'leg_timeout={eff_policy.leg_timeout_sec:.0f}s, no_progress={eff_policy.no_progress_sec:.0f}s, '
+                f'batt_guard={eff_policy.start_battery_pct}%/<={eff_policy.abort_battery_pct}%, '
+                f'auto_patrol={eff_policy.auto_patrol_enabled}, interval={eff_policy.min_interval_sec:.0f}s, '
+                f'hours={eff_policy.allowed_hours_start}-{eff_policy.allowed_hours_end} {eff_policy.timezone_name}, '
                 f'lookaround={lookaround_enabled} [{lookaround_steps}x{360 // max(1, lookaround_steps)}deg @ {lookaround_angular_z:.2f}rad/s])'
             )
 
