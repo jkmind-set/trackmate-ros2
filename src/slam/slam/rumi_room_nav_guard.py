@@ -54,6 +54,35 @@ except ImportError:  # pragma: no cover
 
 import yaml
 
+try:
+    from slam.scan_match_guard import (
+        DEFAULT_FULL_HOUSE_MIN_MARGIN,
+        DEFAULT_FULL_HOUSE_MIN_SCORE,
+        DEFAULT_OVERRIDE_MIN_IMPROVEMENT,
+        DEFAULT_ROOM_SCOPED_MIN_MARGIN,
+        DEFAULT_ROOM_SCOPED_MIN_SCORE,
+        DEFAULT_ROOM_SCOPE_RADIUS_M,
+        DEFAULT_VERIFY_MIN_SCORE,
+        LiveScanMatchBackend,
+        MapScanMatcher,
+        PoseVerificationResult,
+        verify_or_relocalize_pose,
+    )
+except ImportError:  # pragma: no cover
+    from scan_match_guard import (  # type: ignore
+        DEFAULT_FULL_HOUSE_MIN_MARGIN,
+        DEFAULT_FULL_HOUSE_MIN_SCORE,
+        DEFAULT_OVERRIDE_MIN_IMPROVEMENT,
+        DEFAULT_ROOM_SCOPED_MIN_MARGIN,
+        DEFAULT_ROOM_SCOPED_MIN_SCORE,
+        DEFAULT_ROOM_SCOPE_RADIUS_M,
+        DEFAULT_VERIFY_MIN_SCORE,
+        LiveScanMatchBackend,
+        MapScanMatcher,
+        PoseVerificationResult,
+        verify_or_relocalize_pose,
+    )
+
 GO_ROOM_TOPIC = '/rumi/go_room'
 PATROL_TOPIC = '/rumi/patrol'
 STOP_TOPIC = '/rumi/stop'
@@ -297,6 +326,9 @@ class SafetySnapshot:
     current_room: str | None = None
     pose_uncertainty: float | None = None
     pose_known: bool = True
+    pose_x: float | None = None
+    pose_y: float | None = None
+    pose_yaw: float | None = None
 
 
 @dataclass(frozen=True)
@@ -308,6 +340,8 @@ class RoomGoalDecision:
     target: RoomTarget | None = None
     cancel_previous: bool = False
     reason: str = 'ok'
+    relocalized_pose: tuple[float, float, float] | None = None
+    clear_costmaps: bool = False
 
 
 @dataclass(frozen=True)
@@ -333,6 +367,8 @@ class PatrolTickAction:
     angular_z: float = 0.0
     status_changed: bool = False
     reason: str = ''
+    relocalized_pose: tuple[float, float, float] | None = None
+    clear_costmaps: bool = False
 
 
 def load_rooms_config(rooms_yaml: str) -> tuple[str, dict[str, RoomTarget], dict[str, str]]:
@@ -420,6 +456,7 @@ class RumiRoomNavGuardState:
         patrol_abort_pct: int | None = None,
         policy: PatrolPolicyConfig | None = None,
         people_announcer: PeopleAnnouncer | None = None,
+        pose_verifier: Callable[[SafetySnapshot, tuple[float, float] | None, bool], PoseVerificationResult] | None = None,
         lookaround_enabled: bool = DEFAULT_LOOKAROUND_ENABLED,
         lookaround_dwell_sec: float = DEFAULT_LOOKAROUND_DWELL_SEC,
         lookaround_steps: int = DEFAULT_LOOKAROUND_STEPS,
@@ -488,6 +525,7 @@ class RumiRoomNavGuardState:
         self.people_announcer: PeopleAnnouncer = (
             people_announcer if people_announcer is not None else LogOnlyPeopleAnnouncer()
         )
+        self.pose_verifier = pose_verifier
 
         self.lookaround_enabled = bool(lookaround_enabled)
         self.lookaround_dwell_sec = max(5.0, float(lookaround_dwell_sec))
@@ -521,9 +559,18 @@ class RumiRoomNavGuardState:
         self._best_distance: float | None = None
         self._last_progress_xy: tuple[float, float] | None = None
         self._last_progress_at: float | None = None
+        self._leg_made_progress: bool = False
+        self._patrol_relocalize_attempted_for_room: bool = False
         self._last_patrol_at: float | None = None
         self._last_announcement_at: float | None = None
         self.announcement_count: int = 0
+
+        # Pose-drift / scan-match verification state
+        self.pose_verified: bool | None = None
+        self.pose_verify_score: float | None = None
+        self.pose_verify_margin: float | None = None
+        self.pose_verify_attempts: int = 0
+        self.pose_verify_reason: str = 'unverified'
 
         # Step 3 look-around state
         self._lookaround_plan: list[tuple[float, float]] = []
@@ -643,6 +690,8 @@ class RumiRoomNavGuardState:
         self._best_distance = None
         self._last_progress_xy = None
         self._last_progress_at = None
+        self._leg_made_progress = False
+        self._patrol_relocalize_attempted_for_room = False
         if not keep_history:
             self.patrol_rooms = []
             self._patrol_idx = 0
@@ -679,8 +728,47 @@ class RumiRoomNavGuardState:
         self._best_distance = None
         self._last_progress_xy = None
         self._last_progress_at = now
+        self._leg_made_progress = False
 
-    def _start_patrol_leg(self, target: RoomTarget, *, reason: str, cancel_previous: bool) -> PatrolTickAction:
+    def _run_pose_verification(
+        self,
+        safety: SafetySnapshot,
+        *,
+        force_relocalize: bool = False,
+    ) -> PoseVerificationResult | None:
+        """Run stationary pre-flight / post-abort pose verification if configured."""
+        if self.pose_verifier is None:
+            return None
+        room_center_xy: tuple[float, float] | None = None
+        cur_room = (safety.current_room or '').strip().lower()
+        if cur_room and cur_room in self.rooms:
+            rt = self.rooms[cur_room]
+            room_center_xy = (rt.x, rt.y)
+        elif (
+            safety.pose_x is not None
+            and safety.pose_y is not None
+            and math.isfinite(safety.pose_x)
+            and math.isfinite(safety.pose_y)
+        ):
+            room_center_xy = (float(safety.pose_x), float(safety.pose_y))
+
+        res = self.pose_verifier(safety, room_center_xy, force_relocalize)
+        self.pose_verified = bool(res.verified)
+        self.pose_verify_score = res.score
+        self.pose_verify_margin = res.margin
+        self.pose_verify_attempts = int(res.attempts)
+        self.pose_verify_reason = str(res.reason)
+        return res
+
+    def _start_patrol_leg(
+        self,
+        target: RoomTarget,
+        *,
+        reason: str,
+        cancel_previous: bool,
+        relocalized_pose: tuple[float, float, float] | None = None,
+        clear_costmaps: bool = False,
+    ) -> PatrolTickAction:
         self._seq += 1
         self.state = 'navigating'
         self.room = target.name
@@ -696,6 +784,8 @@ class RumiRoomNavGuardState:
             cancel_previous=cancel_previous,
             status_changed=True,
             reason=reason,
+            relocalized_pose=relocalized_pose,
+            clear_costmaps=clear_costmaps,
         )
 
     # ---------- Step 1 Single Room Goal ----------
@@ -991,6 +1081,33 @@ class RumiRoomNavGuardState:
                 reason=deny,
             )
 
+        # Pre-flight stationary pose verification / re-localization (refuse pose_unverified zero motion if fails)
+        reloc_pose: tuple[float, float, float] | None = None
+        clear_cm = False
+        pose_ver = self._run_pose_verification(safety, force_relocalize=False)
+        if pose_ver is not None:
+            if not pose_ver.verified:
+                if not self.is_navigating and not self.patrol_active:
+                    self.state = 'failed'
+                    self.room = targets[0].name
+                    self.reason = 'pose_unverified'
+                    self.distance_remaining = None
+                return RoomGoalDecision(
+                    accepted=False,
+                    seq=self._seq,
+                    target=None,
+                    cancel_previous=False,
+                    reason='pose_unverified',
+                )
+            if (
+                pose_ver.should_publish_initial_pose
+                and pose_ver.x is not None
+                and pose_ver.y is not None
+                and pose_ver.yaw is not None
+            ):
+                reloc_pose = (pose_ver.x, pose_ver.y, pose_ver.yaw)
+                clear_cm = True
+
         replacing = self.has_active_goal or self.patrol_active
         self.patrol_active = True
         self.patrol_source = source
@@ -998,6 +1115,7 @@ class RumiRoomNavGuardState:
         self._patrol_idx = 0
         self.skipped_rooms = []
         self._patrol_retry_count = 0
+        self._patrol_relocalize_attempted_for_room = False
         self._patrol_succeeded_count = 0
         self._last_patrol_at = float(self._clock())
         first_target = targets[0]
@@ -1005,6 +1123,8 @@ class RumiRoomNavGuardState:
             first_target,
             reason='patrol_replaced' if replacing else 'patrol_started',
             cancel_previous=replacing,
+            relocalized_pose=reloc_pose,
+            clear_costmaps=clear_cm,
         )
         return RoomGoalDecision(
             accepted=True,
@@ -1012,6 +1132,8 @@ class RumiRoomNavGuardState:
             target=first_target,
             cancel_previous=replacing,
             reason=act.reason,
+            relocalized_pose=reloc_pose,
+            clear_costmaps=clear_cm,
         )
 
     # ---------- Stop / Cancel ----------
@@ -1097,6 +1219,7 @@ class RumiRoomNavGuardState:
     def _advance_after_room_done(self, safety: SafetySnapshot) -> PatrolTickAction:
         """Advance to the next patrol room or finish patrol cleanly."""
         self._patrol_retry_count = 0
+        self._patrol_relocalize_attempted_for_room = False
         self._patrol_idx += 1
         if self._patrol_idx >= len(self.patrol_rooms):
             had_skips = bool(self.skipped_rooms)
@@ -1129,12 +1252,45 @@ class RumiRoomNavGuardState:
         if safety.battery_pct is not None and safety.battery_pct <= self.patrol_abort_pct:
             return self._trigger_battery_abort(safety)
 
+        # Pre-flight stationary pose verification before dispatching next patrol leg
+        reloc_pose: tuple[float, float, float] | None = None
+        clear_cm = False
+        pose_ver = self._run_pose_verification(safety, force_relocalize=False)
+        if pose_ver is not None:
+            if not pose_ver.verified:
+                self._seq += 1
+                self._clear_patrol_state(keep_history=True)
+                self.state = 'failed'
+                self.reason = 'pose_unverified'
+                self.distance_remaining = None
+                return PatrolTickAction(
+                    action='cancel_and_stop',
+                    seq=self._seq,
+                    publish_zero=True,
+                    status_changed=True,
+                    reason='pose_unverified',
+                )
+            if (
+                pose_ver.should_publish_initial_pose
+                and pose_ver.x is not None
+                and pose_ver.y is not None
+                and pose_ver.yaw is not None
+            ):
+                reloc_pose = (pose_ver.x, pose_ver.y, pose_ver.yaw)
+                clear_cm = True
+
         next_name = self.patrol_rooms[self._patrol_idx]
         next_target = self.rooms[next_name]
-        return self._start_patrol_leg(next_target, reason='patrol_next_room', cancel_previous=False)
+        return self._start_patrol_leg(
+            next_target,
+            reason='patrol_next_room',
+            cancel_previous=False,
+            relocalized_pose=reloc_pose,
+            clear_costmaps=clear_cm,
+        )
 
     def _handle_patrol_leg_failure(self, failure_reason: str, safety: SafetySnapshot) -> PatrolTickAction:
-        """Wait 30s and retry once; on second failure skip room and continue patrol."""
+        """Handle patrol leg failure: immediate planner failure re-verifies once + clears costmaps + retries; else retry/skip."""
         if self._patrol_phase == 'abort_study':
             if self._patrol_retry_count == 0:
                 self._patrol_retry_count = 1
@@ -1151,6 +1307,56 @@ class RumiRoomNavGuardState:
             return PatrolTickAction(action='none', status_changed=True, reason=self.reason)
 
         current_room = self.patrol_rooms[self._patrol_idx]
+
+        # Immediate planner failure (aborted/failed/rejected with zero progress):
+        # re-verify / stationary re-localize ONCE, clear costmaps, and retry immediately; else skip!
+        is_immediate_planner_fail = (
+            not self._leg_made_progress
+            and failure_reason in ('goal_aborted', 'goal_failed', 'goal_rejected')
+        )
+        if (
+            is_immediate_planner_fail
+            and self.pose_verifier is not None
+            and not self._patrol_relocalize_attempted_for_room
+            and self._patrol_retry_count == 0
+        ):
+            self._patrol_relocalize_attempted_for_room = True
+            pose_ver = self._run_pose_verification(safety, force_relocalize=True)
+            if pose_ver is not None and pose_ver.verified:
+                self._patrol_retry_count = 1
+                reloc_pose = (
+                    (pose_ver.x, pose_ver.y, pose_ver.yaw)
+                    if (
+                        pose_ver.should_publish_initial_pose
+                        and pose_ver.x is not None
+                        and pose_ver.y is not None
+                        and pose_ver.yaw is not None
+                    )
+                    else None
+                )
+                retry_target = self.rooms[current_room]
+                return self._start_patrol_leg(
+                    retry_target,
+                    reason='patrol_planner_abort_relocalized_retry',
+                    cancel_previous=False,
+                    relocalized_pose=reloc_pose,
+                    clear_costmaps=True,
+                )
+            # Re-verification / re-localization failed strict gate -> refuse blind motion (pose_unverified)
+            self._seq += 1
+            self._clear_patrol_state(keep_history=True)
+            self.state = 'failed'
+            self.room = current_room
+            self.reason = 'pose_unverified'
+            self.distance_remaining = None
+            return PatrolTickAction(
+                action='cancel_and_stop',
+                seq=self._seq,
+                publish_zero=True,
+                status_changed=True,
+                reason='pose_unverified',
+            )
+
         if self._patrol_retry_count == 0:
             self._patrol_retry_count = 1
             self._patrol_phase = 'retry_wait'
@@ -1202,9 +1408,13 @@ class RumiRoomNavGuardState:
             self.distance_remaining = round(d, 3)
             # Ignore non-positive distance_remaining (Nav2 Humble sends 0.0 before first path computes).
             if self.patrol_active and self._patrol_phase in ('navigating', 'abort_study') and d > 0.0:
-                if self._best_distance is None or (self._best_distance - d) >= self.patrol_progress_min_m:
+                if self._best_distance is None:
                     self._best_distance = d
                     self._last_progress_at = now
+                elif (self._best_distance - d) >= self.patrol_progress_min_m:
+                    self._best_distance = d
+                    self._last_progress_at = now
+                    self._leg_made_progress = True
         if (
             self.patrol_active
             and self._patrol_phase in ('navigating', 'abort_study')
@@ -1218,6 +1428,7 @@ class RumiRoomNavGuardState:
             elif math.hypot(px - self._last_progress_xy[0], py - self._last_progress_xy[1]) >= self.patrol_progress_min_m:
                 self._last_progress_xy = (px, py)
                 self._last_progress_at = now
+                self._leg_made_progress = True
         return True
 
     def on_result(self, seq: int, outcome: str, safety: SafetySnapshot | None = None) -> PatrolTickAction:
@@ -1533,9 +1744,35 @@ class RumiRoomNavGuardState:
                 return self._advance_after_room_done(safety)
             return PatrolTickAction()
 
-        # 5. Retry-wait timer completion -> retry the same room once
+        # 6. Retry-wait timer completion -> pre-flight pose verification + retry same room once
         if self._patrol_phase == 'retry_wait' and self._phase_deadline is not None:
             if now >= self._phase_deadline:
+                reloc_pose: tuple[float, float, float] | None = None
+                clear_cm = False
+                pose_ver = self._run_pose_verification(safety, force_relocalize=False)
+                if pose_ver is not None:
+                    if not pose_ver.verified:
+                        self._seq += 1
+                        self._clear_patrol_state(keep_history=True)
+                        self.state = 'failed'
+                        self.reason = 'pose_unverified'
+                        self.distance_remaining = None
+                        return PatrolTickAction(
+                            action='cancel_and_stop',
+                            seq=self._seq,
+                            publish_zero=True,
+                            status_changed=True,
+                            reason='pose_unverified',
+                        )
+                    if (
+                        pose_ver.should_publish_initial_pose
+                        and pose_ver.x is not None
+                        and pose_ver.y is not None
+                        and pose_ver.yaw is not None
+                    ):
+                        reloc_pose = (pose_ver.x, pose_ver.y, pose_ver.yaw)
+                        clear_cm = True
+
                 if self.reason == 'battery_abort_return_study':
                     study_target = self.rooms.get(RETURN_ROOM_NAME)
                     if study_target is None:
@@ -1558,10 +1795,18 @@ class RumiRoomNavGuardState:
                         cancel_previous=False,
                         status_changed=True,
                         reason='battery_abort_return_study',
+                        relocalized_pose=reloc_pose,
+                        clear_costmaps=clear_cm,
                     )
                 retry_room = self.patrol_rooms[self._patrol_idx]
                 retry_target = self.rooms[retry_room]
-                return self._start_patrol_leg(retry_target, reason='patrol_retry', cancel_previous=False)
+                return self._start_patrol_leg(
+                    retry_target,
+                    reason='patrol_retry',
+                    cancel_previous=False,
+                    relocalized_pose=reloc_pose,
+                    clear_costmaps=clear_cm,
+                )
 
         return PatrolTickAction()
 
@@ -1643,24 +1888,39 @@ class RumiRoomNavGuardState:
                 'allowed_hours': f'{self.policy.allowed_hours_start}-{self.policy.allowed_hours_end}',
                 'timezone': self.policy.timezone_name,
             },
+            # Pose-drift / scan-match guard fields
+            'pose_verified': self.pose_verified,
+            'pose_score': self.pose_verify_score,
+            'pose_margin': self.pose_verify_margin,
+            'pose_attempts': self.pose_verify_attempts,
+            'pose_verification': {
+                'pose_verified': self.pose_verified,
+                'score': self.pose_verify_score,
+                'margin': self.pose_verify_margin,
+                'attempts': self.pose_verify_attempts,
+                'reason': self.pose_verify_reason,
+            },
         }
 
 
 def main(args=None) -> None:
     import rclpy
     from action_msgs.msg import GoalStatus
-    from geometry_msgs.msg import PoseStamped, Twist
+    from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
     from nav2_msgs.action import NavigateToPose
+    from nav2_msgs.srv import ClearEntireCostmap
     from nav_msgs.msg import Odometry
     from rclpy.action import ActionClient
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from sensor_msgs.msg import LaserScan
     from std_msgs.msg import String, UInt16
 
     class RumiRoomNavGuardNode(Node):
         def __init__(self) -> None:
             super().__init__('rumi_room_nav_guard')
             self.declare_parameter('rooms_yaml', '/home/ubuntu/ros2_ws/src/slam/maps/house_rooms.yaml')
+            self.declare_parameter('map_yaml', '/home/ubuntu/ros2_ws/src/slam/maps/house.yaml')
             self.declare_parameter('patrol_policy_yaml', '/home/ubuntu/ros2_ws/src/slam/config/rumi_patrol_policy.yaml')
             self.declare_parameter('api_status_url', DEFAULT_API_STATUS_URL)
             self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
@@ -1687,6 +1947,7 @@ def main(args=None) -> None:
             self.declare_parameter('control_hz', DEFAULT_CONTROL_HZ)
 
             rooms_yaml = str(self.get_parameter('rooms_yaml').value)
+            map_yaml = str(self.get_parameter('map_yaml').value)
             policy_yaml = str(self.get_parameter('patrol_policy_yaml').value)
             self.api_status_url = str(self.get_parameter('api_status_url').value).strip()
             self.battery_stale_sec = float(self.get_parameter('battery_stale_sec').value)
@@ -1730,6 +1991,20 @@ def main(args=None) -> None:
                 people_announcement_cooldown_sec=yaml_policy.people_announcement_cooldown_sec,
             )
 
+            self._lock = threading.RLock()
+            self._active_goal_handle: Any = None
+            self._last_feedback_pub_at: float = 0.0
+            self._odom_yaw_rad: float | None = None
+            self._latest_scan: Any = None
+            self._amcl_pose_xyyaw: tuple[float, float, float] | None = None
+            self._amcl_pose_updated_at: float = 0.0
+
+            self._scan_matcher = MapScanMatcher(map_yaml)
+            self._scan_backend = LiveScanMatchBackend(
+                self._scan_matcher,
+                self._get_latest_scan,
+            )
+
             _, rooms, aliases = load_rooms_config(rooms_yaml)
             self.state = RumiRoomNavGuardState(
                 rooms=rooms,
@@ -1742,6 +2017,7 @@ def main(args=None) -> None:
                 patrol_leg_timeout_sec=patrol_leg_timeout_sec,
                 policy=eff_policy,
                 people_announcer=LogOnlyPeopleAnnouncer(logger=self.get_logger().info),
+                pose_verifier=self._verify_pose_live,
                 lookaround_enabled=lookaround_enabled,
                 lookaround_dwell_sec=lookaround_dwell_sec,
                 lookaround_steps=lookaround_steps,
@@ -1752,11 +2028,6 @@ def main(args=None) -> None:
                 clock=time.time,
                 mono_clock=time.monotonic,
             )
-
-            self._lock = threading.RLock()
-            self._active_goal_handle: Any = None
-            self._last_feedback_pub_at: float = 0.0
-            self._odom_yaw_rad: float | None = None
 
             # Direct battery subscription (second source for fail-closed checks)
             self._ros_batt_mv: int | None = None
@@ -1771,6 +2042,9 @@ def main(args=None) -> None:
             self._api_current_room: str | None = None
             self._api_pose_uncertainty: float | None = None
             self._api_pose_known: bool = True
+            self._api_pose_x: float | None = None
+            self._api_pose_y: float | None = None
+            self._api_pose_yaw: float | None = None
             self._api_updated_at: float = 0.0
 
             status_qos = QoSProfile(
@@ -1781,13 +2055,22 @@ def main(args=None) -> None:
             self.status_pub = self.create_publisher(String, NAV_STATUS_TOPIC, status_qos)
             self.rumi_cmd_vel_pub = self.create_publisher(Twist, LOOKAROUND_CMD_VEL_TOPIC, 10)
             self.cmd_vel_pub = self.create_publisher(Twist, STOP_CMD_VEL_TOPIC, 10)
+            self.initialpose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
             self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+            self.clear_global_costmap_client = self.create_client(
+                ClearEntireCostmap, '/global_costmap/clear_entirely_global_costmap'
+            )
+            self.clear_local_costmap_client = self.create_client(
+                ClearEntireCostmap, '/local_costmap/clear_entirely_local_costmap'
+            )
 
             self.create_subscription(String, GO_ROOM_TOPIC, self._on_go_room, 10)
             self.create_subscription(String, PATROL_TOPIC, self._on_patrol, 10)
             self.create_subscription(String, STOP_TOPIC, self._on_stop, 10)
             self.create_subscription(UInt16, '/ros_robot_controller/battery', self._on_battery, 10)
             self.create_subscription(Odometry, '/odom', self._on_odom, 10)
+            self.create_subscription(LaserScan, '/scan_raw', self._on_scan, 10)
+            self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self._on_amcl_pose, 10)
 
             self.create_timer(1.0 / control_hz, self._on_control_tick)
             self.create_timer(heartbeat_sec, self._on_heartbeat)
@@ -1803,6 +2086,82 @@ def main(args=None) -> None:
                 f'hours={eff_policy.allowed_hours_start}-{eff_policy.allowed_hours_end} {eff_policy.timezone_name}, '
                 f'lookaround={lookaround_enabled} [{lookaround_steps}x{360 // max(1, lookaround_steps)}deg @ {lookaround_angular_z:.2f}rad/s])'
             )
+
+        def _get_latest_scan(self) -> Any:
+            with self._lock:
+                return self._latest_scan
+
+        def _on_scan(self, msg: LaserScan) -> None:
+            with self._lock:
+                self._latest_scan = msg
+
+        def _on_amcl_pose(self, msg: PoseWithCovarianceStamped) -> None:
+            p = msg.pose.pose.position
+            q = msg.pose.pose.orientation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            if math.isfinite(p.x) and math.isfinite(p.y) and math.isfinite(yaw):
+                with self._lock:
+                    self._amcl_pose_xyyaw = (float(p.x), float(p.y), float(yaw))
+                    self._amcl_pose_updated_at = time.monotonic()
+
+        def _verify_pose_live(
+            self,
+            safety: SafetySnapshot,
+            room_center_xy: tuple[float, float] | None,
+            force_relocalize: bool,
+        ) -> PoseVerificationResult:
+            res = verify_or_relocalize_pose(
+                self._scan_backend,
+                current_x=safety.pose_x,
+                current_y=safety.pose_y,
+                current_yaw=safety.pose_yaw,
+                pose_known=safety.pose_known,
+                pose_uncertainty=safety.pose_uncertainty,
+                room_center_xy=room_center_xy,
+                force_relocalize=force_relocalize,
+                verify_min_score=DEFAULT_VERIFY_MIN_SCORE,
+                room_min_score=DEFAULT_ROOM_SCOPED_MIN_SCORE,
+                room_min_margin=DEFAULT_ROOM_SCOPED_MIN_MARGIN,
+                full_min_score=DEFAULT_FULL_HOUSE_MIN_SCORE,
+                full_min_margin=DEFAULT_FULL_HOUSE_MIN_MARGIN,
+                override_min_improvement=DEFAULT_OVERRIDE_MIN_IMPROVEMENT,
+                room_radius_m=DEFAULT_ROOM_SCOPE_RADIUS_M,
+                max_uncertainty_m=self.state.lookaround_max_uncertainty_m,
+            )
+            self.get_logger().info(
+                f'Pose guard ({res.action}, verified={res.verified}, reason={res.reason}, '
+                f'score={res.score}, margin={res.margin}, attempts={res.attempts})'
+            )
+            return res
+
+        def _publish_initial_pose(self, x: float, y: float, yaw: float) -> None:
+            msg = PoseWithCovarianceStamped()
+            msg.header.frame_id = 'map'
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.pose.pose.position.x = float(x)
+            msg.pose.pose.position.y = float(y)
+            msg.pose.pose.orientation.z = math.sin(yaw * 0.5)
+            msg.pose.pose.orientation.w = math.cos(yaw * 0.5)
+            cov = [0.0] * 36
+            cov[0] = 0.04
+            cov[7] = 0.04
+            cov[35] = 0.03
+            msg.pose.covariance = cov
+            self.initialpose_pub.publish(msg)
+            self.get_logger().info(
+                f'Published stationary scan-match /initialpose ({x:.2f}, {y:.2f}, yaw={math.degrees(yaw):.0f}deg)'
+            )
+
+        def _clear_nav2_costmaps(self) -> None:
+            for name, client in (
+                ('global', self.clear_global_costmap_client),
+                ('local', self.clear_local_costmap_client),
+            ):
+                try:
+                    if client.service_is_ready():
+                        client.call_async(ClearEntireCostmap.Request())
+                except Exception as exc:
+                    self.get_logger().warning(f'Costmap clear ({name}) failed: {exc}')
 
         def _on_odom(self, msg: Odometry) -> None:
             q = msg.pose.pose.orientation
@@ -1841,6 +2200,12 @@ def main(args=None) -> None:
                     unc = pose.get('uncertainty')
                     self._api_pose_uncertainty = float(unc) if isinstance(unc, (int, float)) else None
                     self._api_pose_known = bool(pose.get('known', True))
+                    px = pose.get('x')
+                    py = pose.get('y')
+                    pyaw = pose.get('yaw')
+                    self._api_pose_x = float(px) if isinstance(px, (int, float)) else None
+                    self._api_pose_y = float(py) if isinstance(py, (int, float)) else None
+                    self._api_pose_yaw = float(pyaw) if isinstance(pyaw, (int, float)) else None
                     self._api_updated_at = now
             except Exception:
                 pass
@@ -1873,6 +2238,12 @@ def main(args=None) -> None:
 
                 batt_stale = bool(self._api_batt_stale or not ros_fresh)
 
+                amcl_fresh = self._amcl_pose_xyyaw is not None and (now - self._amcl_pose_updated_at) <= 10.0
+                if amcl_fresh and self._amcl_pose_xyyaw is not None:
+                    px, py, pyaw = self._amcl_pose_xyyaw
+                else:
+                    px, py, pyaw = self._api_pose_x, self._api_pose_y, self._api_pose_yaw
+
                 return SafetySnapshot(
                     status_known=status_known,
                     charging=self._api_charging,
@@ -1884,6 +2255,9 @@ def main(args=None) -> None:
                     current_room=self._api_current_room,
                     pose_uncertainty=self._api_pose_uncertainty,
                     pose_known=self._api_pose_known,
+                    pose_x=px,
+                    pose_y=py,
+                    pose_yaw=pyaw,
                 )
 
         def _publish_status(self) -> None:
@@ -1911,9 +2285,17 @@ def main(args=None) -> None:
             seq: int,
             settle_sec: float = 0.12,
             max_wait_sec: float = 0.5,
+            relocalized_pose: tuple[float, float, float] | None = None,
+            clear_costmaps: bool = False,
         ) -> None:
-            """Wait non-blockingly for Nav2 cancel completion (+ brief settle) before sending next goal."""
-            if cancel_future is None:
+            """Apply optional /initialpose + costmap clear and wait non-blockingly before sending goal."""
+            if relocalized_pose is not None:
+                self._publish_initial_pose(relocalized_pose[0], relocalized_pose[1], relocalized_pose[2])
+            if clear_costmaps:
+                self._clear_nav2_costmaps()
+
+            eff_settle = max(settle_sec, 0.40 if (relocalized_pose is not None or clear_costmaps) else settle_sec)
+            if cancel_future is None and relocalized_pose is None and not clear_costmaps:
                 self._dispatch_nav2_goal(target, seq)
                 return
 
@@ -1935,13 +2317,19 @@ def main(args=None) -> None:
                         return
                 self._dispatch_nav2_goal(target, seq)
 
+            if cancel_future is None:
+                settle_timer = self.create_timer(eff_settle, _do_dispatch)
+                with self._lock:
+                    timers.append(settle_timer)
+                return
+
             def _on_cancel_done(_fut: Any) -> None:
                 # Brief settle lets bt_navigator finish halting follow_path before accepting next goal.
-                settle_timer = self.create_timer(settle_sec, _do_dispatch)
+                settle_timer = self.create_timer(eff_settle, _do_dispatch)
                 with self._lock:
                     timers.append(settle_timer)
 
-            fallback_timer = self.create_timer(max_wait_sec, _do_dispatch)
+            fallback_timer = self.create_timer(max(max_wait_sec, eff_settle + 0.15), _do_dispatch)
             with self._lock:
                 timers.append(fallback_timer)
             try:
@@ -2003,7 +2391,13 @@ def main(args=None) -> None:
                 if act.status_changed:
                     self._publish_status()
             elif act.action == 'dispatch' and act.target is not None:
-                self._dispatch_after_cancel(cancel_future, act.target, act.seq)
+                self._dispatch_after_cancel(
+                    cancel_future,
+                    act.target,
+                    act.seq,
+                    relocalized_pose=act.relocalized_pose,
+                    clear_costmaps=act.clear_costmaps,
+                )
             elif act.status_changed:
                 self._publish_status()
 
@@ -2066,11 +2460,19 @@ def main(args=None) -> None:
                 seq = decision.seq
                 target = decision.target
                 rooms_list = list(self.state.patrol_rooms)
+                reloc_pose = decision.relocalized_pose
+                clear_cm = decision.clear_costmaps
 
             self.get_logger().info(
                 f"Starting Rumi patrol {rooms_list} (first='{target.name}', seq={seq})"
             )
-            self._dispatch_after_cancel(cancel_future, target, seq)
+            self._dispatch_after_cancel(
+                cancel_future,
+                target,
+                seq,
+                relocalized_pose=reloc_pose,
+                clear_costmaps=clear_cm,
+            )
 
         def _on_stop(self, _msg: String) -> None:
             with self._lock:

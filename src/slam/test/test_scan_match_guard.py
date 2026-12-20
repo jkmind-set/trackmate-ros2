@@ -1,0 +1,478 @@
+"""Unit tests for TrackMate's pose-drift / LiDAR scan-match guard.
+
+Covers:
+  - 19 Dec regression: weak match 0.665 / 0.051 must NEVER override a valid Study pose
+    (neither in trackmate_api auto_localize nor in rumi_room_nav_guard).
+  - 20 Dec regression: AMCL 1.1 m drift caught pre-flight via stationary room-scoped
+    then full-house scan-match with strict score + margin.
+  - Fail-closed `pose_unverified` refusal (zero motion) on patrol start, next leg, and retry.
+  - Immediate planner failure: re-verify/re-localize once, clear costmaps, retry; else skip.
+  - `/rumi/nav_status` `pose_verified`, `pose_score`, `pose_margin`, `pose_attempts` & `pose_verification`.
+  - Real `house.yaml` / `house.pgm` MapScanMatcher sanity check (when numpy available).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+SLAM_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'slam'))
+ROOMS_YAML = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), '..', 'maps', 'house_rooms.yaml')
+)
+MAP_YAML = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), '..', 'maps', 'house.yaml')
+)
+sys.path.insert(0, SLAM_DIR)
+
+from rumi_room_nav_guard import (
+    PatrolTickAction,
+    RumiRoomNavGuardState,
+    SafetySnapshot,
+    load_rooms_config,
+)
+from scan_match_guard import (
+    MapScanMatcher,
+    ScanMatchResult,
+    evaluate_auto_localize_override,
+    verify_or_relocalize_pose,
+)
+
+
+class FakeClock:
+    def __init__(self, start: float = 1797744000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, sec: float) -> None:
+        self.now += sec
+
+
+class MockScanMatchBackend:
+    """Deterministic backend double for stationary LiDAR scan-match tests."""
+
+    def __init__(
+        self,
+        *,
+        current_score: tuple[float, bool] | None = (0.78, True),
+        room_match: ScanMatchResult | None = None,
+        full_match: ScanMatchResult | None = None,
+    ) -> None:
+        self.current_score = current_score
+        self.room_match = room_match
+        self.full_match = full_match
+        self.calls: list[tuple[str, tuple]] = []
+
+    def score_current_pose(self, x: float, y: float, yaw: float) -> tuple[float, bool] | None:
+        self.calls.append(('score_current_pose', (x, y, yaw)))
+        return self.current_score
+
+    def match_room_scoped(self, center_x: float, center_y: float, radius_m: float) -> ScanMatchResult | None:
+        self.calls.append(('match_room_scoped', (center_x, center_y, radius_m)))
+        return self.room_match
+
+    def match_full_house(self) -> ScanMatchResult | None:
+        self.calls.append(('match_full_house', ()))
+        return self.full_match
+
+
+def _safe_snapshot(
+    *,
+    pct: int = 75,
+    current_room: str = 'study',
+    pose_x: float = 1.75,
+    pose_y: float = 0.74,
+    pose_yaw: float = 3.10,
+    pose_known: bool = True,
+    pose_uncertainty: float = 0.20,
+) -> SafetySnapshot:
+    return SafetySnapshot(
+        status_known=True,
+        charging=False,
+        battery_mv=7950,
+        battery_pct=pct,
+        battery_stale=False,
+        battery_age_sec=0.5,
+        status_age_sec=0.5,
+        current_room=current_room,
+        pose_known=pose_known,
+        pose_uncertainty=pose_uncertainty,
+        pose_x=pose_x,
+        pose_y=pose_y,
+        pose_yaw=pose_yaw,
+    )
+
+
+class PoseDriftDriver:
+    """Mock Nav2 driver recording dispatches, relocalized /initialpose publishes, and costmap clears."""
+
+    def __init__(self, guard: RumiRoomNavGuardState, clock: FakeClock) -> None:
+        self.guard = guard
+        self.clock = clock
+        self.dispatched: list[tuple[int, str]] = []
+        self.relocalized_poses: list[tuple[float, float, float]] = []
+        self.costmap_clears: int = 0
+        self.cancelled: list[int] = []
+        self.zero_publishes: int = 0
+        self.active_seq: int | None = None
+
+    def _apply(self, act: PatrolTickAction) -> None:
+        if act.cancel_previous or act.action in ('cancel_and_stop', 'cancel_goal'):
+            if self.active_seq is not None:
+                self.cancelled.append(self.active_seq)
+                self.active_seq = None
+        if act.publish_zero:
+            self.zero_publishes += 1
+        if act.relocalized_pose is not None:
+            self.relocalized_poses.append(act.relocalized_pose)
+        if act.clear_costmaps:
+            self.costmap_clears += 1
+        if act.action == 'dispatch' and act.target is not None:
+            self.active_seq = act.seq
+            self.dispatched.append((act.seq, act.target.name))
+
+    def send_patrol(self, spec: str, safety: SafetySnapshot):
+        dec = self.guard.request_patrol(spec, safety)
+        if dec.accepted and dec.target is not None:
+            if dec.relocalized_pose is not None:
+                self.relocalized_poses.append(dec.relocalized_pose)
+            if dec.clear_costmaps:
+                self.costmap_clears += 1
+            self.active_seq = dec.seq
+            self.dispatched.append((dec.seq, dec.target.name))
+        return dec
+
+    def complete_active(self, outcome: str, safety: SafetySnapshot) -> None:
+        assert self.active_seq is not None
+        seq = self.active_seq
+        self.active_seq = None
+        act = self.guard.on_result(seq, outcome, safety)
+        self._apply(act)
+
+    def tick_for(self, seconds: float, safety: SafetySnapshot, step: float = 1.0) -> None:
+        elapsed = 0.0
+        while elapsed < seconds - 1e-9:
+            dt = min(step, seconds - elapsed)
+            self.clock.advance(dt)
+            elapsed += dt
+            act = self.guard.tick(safety)
+            self._apply(act)
+
+
+class ScanMatchGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        _, self.rooms, self.aliases = load_rooms_config(ROOMS_YAML)
+
+    def test_19_dec_regression_weak_0665_0051_never_overrides_valid_study_pose(self):
+        """Regression (19 Dec): weak full-house match 0.665 / 0.051 must NEVER override valid Study pose."""
+        weak_hall_match = ScanMatchResult(
+            x=-0.93,
+            y=-2.53,
+            yaw=1.20,
+            score=0.665,
+            margin=0.051,
+            on_free_cell=True,
+            scope='full_house',
+        )
+
+        # 1. Direct trackmate_api override evaluator rejects 0.665/0.051 WITH valid current pose
+        accept_with_valid, reason_valid = evaluate_auto_localize_override(
+            candidate=weak_hall_match,
+            current_score=0.76,
+            current_on_free_cell=True,
+        )
+        self.assertFalse(accept_with_valid)
+        self.assertEqual(reason_valid, 'weak_match_kept_valid_pose')
+
+        # 2. Rejects 0.665/0.051 EVEN WITHOUT a current valid pose (fails strict 0.72 / 0.08 gate)
+        accept_no_cur, reason_no_cur = evaluate_auto_localize_override(
+            candidate=weak_hall_match,
+            current_score=None,
+            current_on_free_cell=False,
+        )
+        self.assertFalse(accept_no_cur)
+        self.assertEqual(reason_no_cur, 'scan_match_below_gate')
+
+        # 3. Stationary verify_or_relocalize_pose keeps valid Study pose even under force_relocalize=True
+        backend = MockScanMatchBackend(
+            current_score=(0.74, True),
+            room_match=ScanMatchResult(x=1.80, y=0.70, yaw=3.10, score=0.665, margin=0.051, on_free_cell=True, scope='room_scoped'),
+            full_match=weak_hall_match,
+        )
+        res = verify_or_relocalize_pose(
+            backend,
+            current_x=1.75,
+            current_y=0.74,
+            current_yaw=3.10,
+            pose_known=True,
+            pose_uncertainty=0.22,
+            room_center_xy=(2.00, 0.60),
+            force_relocalize=True,
+        )
+        self.assertTrue(res.verified)
+        self.assertEqual(res.action, 'keep_current')
+        self.assertEqual(res.reason, 'weak_match_kept_valid_pose')
+        self.assertFalse(res.should_publish_initial_pose)
+        self.assertAlmostEqual(res.x, 1.75, places=3)
+        self.assertAlmostEqual(res.y, 0.74, places=3)
+        self.assertEqual(res.attempts, 3)
+
+    def test_20_dec_regression_amcl_drift_relocalizes_room_scoped_then_full_house(self):
+        """Regression (20 Dec): AMCL drifted ~1.1m south to (1.60, -0.37) -> stationary room-scoped recovery."""
+        # Case A: room-scoped scan-match finds strong Study pose -> recovers in 2 attempts
+        backend_room = MockScanMatchBackend(
+            current_score=(0.24, False),  # Drifted into blocked/low-score cell
+            room_match=ScanMatchResult(
+                x=1.76, y=0.72, yaw=3.12, score=0.84, margin=0.18, on_free_cell=True, scope='room_scoped'
+            ),
+            full_match=None,
+        )
+        res_room = verify_or_relocalize_pose(
+            backend_room,
+            current_x=1.60,
+            current_y=-0.37,
+            current_yaw=3.12,
+            pose_known=True,
+            pose_uncertainty=0.25,
+            room_center_xy=(2.00, 0.60),
+        )
+        self.assertTrue(res_room.verified)
+        self.assertEqual(res_room.action, 'relocalized')
+        self.assertEqual(res_room.reason, 'relocalized_room_scoped')
+        self.assertTrue(res_room.should_publish_initial_pose)
+        self.assertEqual(res_room.attempts, 2)
+        self.assertAlmostEqual(res_room.x, 1.76, places=2)
+        self.assertEqual([c[0] for c in backend_room.calls], ['score_current_pose', 'match_room_scoped'])
+
+        # Case B: room-scoped fails (e.g. robot carried to another room) -> escalates to full-house
+        backend_full = MockScanMatchBackend(
+            current_score=(0.18, True),
+            room_match=ScanMatchResult(
+                x=1.80, y=0.60, yaw=0.0, score=0.52, margin=0.03, on_free_cell=True, scope='room_scoped'
+            ),
+            full_match=ScanMatchResult(
+                x=-2.75, y=-2.15, yaw=0.20, score=0.86, margin=0.22, on_free_cell=True, scope='full_house'
+            ),
+        )
+        res_full = verify_or_relocalize_pose(
+            backend_full,
+            current_x=1.60,
+            current_y=-0.37,
+            current_yaw=3.12,
+            pose_known=True,
+            pose_uncertainty=0.30,
+            room_center_xy=(2.00, 0.60),
+        )
+        self.assertTrue(res_full.verified)
+        self.assertEqual(res_full.action, 'relocalized')
+        self.assertEqual(res_full.reason, 'relocalized_full_house')
+        self.assertTrue(res_full.should_publish_initial_pose)
+        self.assertEqual(res_full.attempts, 3)
+        self.assertAlmostEqual(res_full.x, -2.75, places=2)
+        self.assertEqual(
+            [c[0] for c in backend_full.calls],
+            ['score_current_pose', 'match_room_scoped', 'match_full_house'],
+        )
+
+    def test_preflight_refuses_pose_unverified_with_zero_motion_and_populates_nav_status(self):
+        """If current pose is bad and room/full scan-matches are weak (0.665/0.051), refuse pose_unverified zero motion."""
+        backend = MockScanMatchBackend(
+            current_score=(0.22, False),
+            room_match=ScanMatchResult(x=1.70, y=0.60, yaw=0.0, score=0.55, margin=0.04, on_free_cell=True, scope='room_scoped'),
+            full_match=ScanMatchResult(x=-0.93, y=-2.53, yaw=1.2, score=0.665, margin=0.051, on_free_cell=True, scope='full_house'),
+        )
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            pose_verifier=lambda snap, center, force: verify_or_relocalize_pose(
+                backend,
+                current_x=snap.pose_x,
+                current_y=snap.pose_y,
+                current_yaw=snap.pose_yaw,
+                pose_known=snap.pose_known,
+                pose_uncertainty=snap.pose_uncertainty,
+                room_center_xy=center,
+                force_relocalize=force,
+            ),
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        driver = PoseDriftDriver(guard, self.clock)
+        drifted_snap = _safe_snapshot(pose_x=1.60, pose_y=-0.37)
+
+        dec = driver.send_patrol('kitchen,study', drifted_snap)
+        self.assertFalse(dec.accepted)
+        self.assertEqual(dec.reason, 'pose_unverified')
+        self.assertEqual(driver.dispatched, [])
+        self.assertEqual(driver.relocalized_poses, [])
+        self.assertFalse(guard.patrol_active)
+        self.assertEqual(guard.state, 'failed')
+
+        st = guard.build_status_payload(drifted_snap)
+        self.assertFalse(st['pose_verified'])
+        self.assertAlmostEqual(st['pose_score'], 0.665, places=3)
+        self.assertAlmostEqual(st['pose_margin'], 0.051, places=3)
+        self.assertEqual(st['pose_attempts'], 3)
+        pv = st['pose_verification']
+        self.assertFalse(pv['pose_verified'])
+        self.assertAlmostEqual(pv['score'], 0.665, places=3)
+        self.assertAlmostEqual(pv['margin'], 0.051, places=3)
+        self.assertEqual(pv['attempts'], 3)
+        self.assertEqual(pv['reason'], 'pose_unverified')
+
+    def test_immediate_planner_failure_relocalizes_once_clears_costmaps_and_retries(self):
+        """After immediate planner abort (0 progress), re-verify/re-localize once, clear costmaps, retry -> succeeds."""
+        # Pre-flight passes cleanly at start; then pose drifts and kitchen aborts immediately!
+        backend = MockScanMatchBackend(
+            current_score=(0.80, True),
+            room_match=ScanMatchResult(
+                x=1.78, y=0.72, yaw=3.10, score=0.88, margin=0.20, on_free_cell=True, scope='room_scoped'
+            ),
+        )
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            patrol_dwell_sec=0.0,
+            pose_verifier=lambda snap, center, force: verify_or_relocalize_pose(
+                backend,
+                current_x=snap.pose_x,
+                current_y=snap.pose_y,
+                current_yaw=snap.pose_yaw,
+                pose_known=snap.pose_known,
+                pose_uncertainty=snap.pose_uncertainty,
+                room_center_xy=center,
+                force_relocalize=force,
+            ),
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        driver = PoseDriftDriver(guard, self.clock)
+        snap_ok = _safe_snapshot(pose_x=1.75, pose_y=0.74)
+
+        dec = driver.send_patrol('kitchen,study', snap_ok)
+        self.assertTrue(dec.accepted)
+        self.assertEqual(driver.dispatched, [(dec.seq, 'kitchen')])
+        self.assertEqual(driver.costmap_clears, 0)
+
+        # Simulate AMCL drift + immediate GridBased planner abort (no progress made!)
+        backend.current_score = (0.20, False)
+        snap_drifted = _safe_snapshot(pose_x=1.60, pose_y=-0.37)
+        driver.complete_active('aborted', snap_drifted)
+
+        # Must immediately re-localize, clear costmaps, and retry kitchen ONCE!
+        self.assertEqual([r for _, r in driver.dispatched], ['kitchen', 'kitchen'])
+        self.assertEqual(len(driver.relocalized_poses), 1)
+        self.assertAlmostEqual(driver.relocalized_poses[0][0], 1.78, places=2)
+        self.assertEqual(driver.costmap_clears, 1)
+        self.assertEqual(guard.reason, 'patrol_planner_abort_relocalized_retry')
+
+        # Retry succeeds -> pre-flight verifies next leg -> dispatches study -> patrol completes!
+        backend.current_score = (0.85, True)
+        driver.complete_active('succeeded', _safe_snapshot(current_room='kitchen', pose_x=-2.80, pose_y=-2.20))
+        self.assertEqual([r for _, r in driver.dispatched], ['kitchen', 'kitchen', 'study'])
+        driver.complete_active('succeeded', _safe_snapshot(current_room='study', pose_x=1.95, pose_y=0.60))
+        self.assertFalse(guard.patrol_active)
+        self.assertEqual(guard.reason, 'patrol_complete')
+        self.assertEqual(guard.skipped_rooms, [])
+
+    def test_immediate_planner_failure_retries_once_then_skips_if_still_blocked(self):
+        """If pose is valid (e.g. door closed), immediate planner abort clears costmaps, retries once, then skips."""
+        backend = MockScanMatchBackend(
+            current_score=(0.82, True),
+            room_match=ScanMatchResult(x=1.75, y=0.74, yaw=3.10, score=0.83, margin=0.15, on_free_cell=True, scope='room_scoped'),
+            full_match=ScanMatchResult(x=1.75, y=0.74, yaw=3.10, score=0.83, margin=0.15, on_free_cell=True, scope='full_house'),
+        )
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            patrol_dwell_sec=0.0,
+            pose_verifier=lambda snap, center, force: verify_or_relocalize_pose(
+                backend,
+                current_x=snap.pose_x,
+                current_y=snap.pose_y,
+                current_yaw=snap.pose_yaw,
+                pose_known=snap.pose_known,
+                pose_uncertainty=snap.pose_uncertainty,
+                room_center_xy=center,
+                force_relocalize=force,
+            ),
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        driver = PoseDriftDriver(guard, self.clock)
+        safe = _safe_snapshot()
+
+        driver.send_patrol('kitchen,study', safe)
+        # First immediate abort -> keeps valid pose (no weak override), clears costmaps, retries kitchen ONCE
+        driver.complete_active('aborted', safe)
+        self.assertEqual([r for _, r in driver.dispatched], ['kitchen', 'kitchen'])
+        self.assertEqual(driver.relocalized_poses, [])  # valid pose kept, not overwritten!
+        self.assertEqual(driver.costmap_clears, 1)
+
+        # Second abort on kitchen -> skips kitchen, dispatches study!
+        driver.complete_active('aborted', safe)
+        self.assertEqual(guard.skipped_rooms, ['kitchen'])
+        self.assertEqual([r for _, r in driver.dispatched], ['kitchen', 'kitchen', 'study'])
+
+        driver.complete_active('succeeded', safe)
+        self.assertFalse(guard.patrol_active)
+        self.assertEqual(guard.reason, 'patrol_complete_with_skips')
+
+    def test_preflight_on_retry_wait_refuses_pose_unverified_with_zero_motion(self):
+        """Mid-leg stall enters 30s retry_wait; if pose becomes unverified before retry, refuse zero motion."""
+        backend = MockScanMatchBackend(current_score=(0.82, True))
+        guard = RumiRoomNavGuardState(
+            rooms=self.rooms,
+            aliases=self.aliases,
+            patrol_retry_wait_sec=30.0,
+            pose_verifier=lambda snap, center, force: verify_or_relocalize_pose(
+                backend,
+                current_x=snap.pose_x,
+                current_y=snap.pose_y,
+                current_yaw=snap.pose_yaw,
+                pose_known=snap.pose_known,
+                pose_uncertainty=snap.pose_uncertainty,
+                room_center_xy=center,
+                force_relocalize=force,
+            ),
+            clock=self.clock,
+            mono_clock=self.clock,
+        )
+        driver = PoseDriftDriver(guard, self.clock)
+        safe = _safe_snapshot()
+
+        dec = driver.send_patrol('kitchen,study', safe)
+        # Make real progress first, then abort mid-way -> enters 30s retry_wait
+        guard.on_feedback(dec.seq, 4.5, pose_xy=(1.75, 0.74))
+        guard.on_feedback(dec.seq, 3.8, pose_xy=(1.20, 0.50))
+        driver.complete_active('aborted', safe)
+        self.assertIn('patrol_retry_wait', guard.reason)
+
+        # Pose degrades and scan-match fails before retry fires -> must refuse pose_unverified, zero dispatch!
+        backend.current_score = (0.15, False)
+        backend.room_match = None
+        backend.full_match = None
+        driver.tick_for(30.0, _safe_snapshot(pose_x=1.20, pose_y=0.50))
+        self.assertEqual([r for _, r in driver.dispatched], ['kitchen'])  # no retry dispatched!
+        self.assertFalse(guard.patrol_active)
+        self.assertEqual(guard.state, 'failed')
+        self.assertEqual(guard.reason, 'pose_unverified')
+        self.assertGreaterEqual(driver.zero_publishes, 1)
+
+    def test_map_scan_matcher_loads_real_house_map_and_checks_free_space(self):
+        matcher = MapScanMatcher(MAP_YAML)
+        if not matcher.ready:
+            self.skipTest('numpy not available in local Python environment')
+        self.assertGreater(matcher.width, 50)
+        self.assertGreater(matcher.height, 50)
+        # Known clear Study waypoint (2.00, 0.60) is free; far out-of-bounds (-50, -50) is not free
+        self.assertTrue(matcher.is_free_world(2.00, 0.60))
+        self.assertFalse(matcher.is_free_world(-50.0, -50.0))
+
+
+if __name__ == '__main__':
+    unittest.main()

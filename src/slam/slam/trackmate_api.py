@@ -57,19 +57,37 @@ except ImportError:  # pragma: no cover
 
 try:
     from slam.system_metrics import read_system_metrics
+    from slam.scan_match_guard import (
+        DEFAULT_FULL_HOUSE_MIN_MARGIN,
+        DEFAULT_FULL_HOUSE_MIN_SCORE,
+        DEFAULT_OVERRIDE_MIN_IMPROVEMENT,
+        DEFAULT_VERIFY_MIN_SCORE,
+        MapScanMatcher,
+        ScanMatchResult,
+        evaluate_auto_localize_override,
+    )
 except ImportError:  # pragma: no cover
     from system_metrics import read_system_metrics  # type: ignore
+    from scan_match_guard import (  # type: ignore
+        DEFAULT_FULL_HOUSE_MIN_MARGIN,
+        DEFAULT_FULL_HOUSE_MIN_SCORE,
+        DEFAULT_OVERRIDE_MIN_IMPROVEMENT,
+        DEFAULT_VERIFY_MIN_SCORE,
+        MapScanMatcher,
+        ScanMatchResult,
+        evaluate_auto_localize_override,
+    )
 
 DEFAULT_ROOMS_YAML = '/home/ubuntu/ros2_ws/src/slam/maps/house_rooms.yaml'
 DEFAULT_MAP_YAML = '/home/ubuntu/ros2_ws/src/slam/maps/house.yaml'
 DEFAULT_LAST_POSE_YAML = '/home/ubuntu/.trackmate_last_pose.yaml'
 DEFAULT_TOKEN_FILE = '/home/ubuntu/.trackmate_api_token'
 DEFAULT_PORT = 8090
-DEFAULT_MIN_SCAN_MATCH_SCORE = 0.60
-DEFAULT_MIN_SCAN_MATCH_MARGIN = 0.05
+DEFAULT_MIN_SCAN_MATCH_SCORE = DEFAULT_FULL_HOUSE_MIN_SCORE    # 0.72 (rejects weak 0.665 matches)
+DEFAULT_MIN_SCAN_MATCH_MARGIN = DEFAULT_FULL_HOUSE_MIN_MARGIN  # 0.08 (rejects weak 0.051 margins)
 DEFAULT_CHARGER_ROOM = 'study'
 DEFAULT_CHARGER_ROOM_RADIUS_M = 2.0
-DEFAULT_CHARGER_MIN_SCORE = 0.45
+DEFAULT_CHARGER_MIN_SCORE = 0.70
 DEFAULT_AUTO_LOCALIZE_BATT_WAIT_SEC = 8.0
 MAX_CONFIDENT_POSE_UNCERTAINTY = 0.75
 MAX_HTTP_BODY_BYTES = 65536
@@ -271,6 +289,7 @@ class TrackMateApiNode(Node):
         self._map_free: Any = None
         self._map_walls: Any = None
         self._map_field: Any = None
+        self._scan_matcher: MapScanMatcher | None = None
         self._latest_scan: Any = None
         self._load_map()
 
@@ -368,6 +387,7 @@ class TrackMateApiNode(Node):
         try:
             self.map_png, self.map_meta = render_map_png(self.map_yaml)
             self._build_scan_match_field()
+            self._scan_matcher = MapScanMatcher(self.map_yaml)
         except Exception as exc:
             self.get_logger().warn(f'Could not render map PNG from {self.map_yaml}: {exc}')
 
@@ -1116,11 +1136,37 @@ class TrackMateApiNode(Node):
             self.nav_state = 'low_confidence'
             self._state_changed_at = time.monotonic()
 
+    def _score_current_pose_against_scan(self) -> tuple[float | None, bool]:
+        """Score the current/saved AMCL pose against the live LiDAR scan (zero motion)."""
+        with self._lock:
+            msg = self._latest_scan
+            known = self.pose_known
+            px, py, pyaw = self.pose_x, self.pose_y, self.pose_yaw
+            unc = self.pose_uncertainty
+        if (
+            not known
+            or msg is None
+            or self._scan_matcher is None
+            or not self._scan_matcher.ready
+            or (unc is not None and unc > MAX_CONFIDENT_POSE_UNCERTAINTY)
+        ):
+            return None, False
+        res = self._scan_matcher.score_pose_from_scan(
+            msg.angle_min, msg.angle_increment, msg.ranges, px, py, pyaw
+        )
+        if res is None:
+            return None, False
+        return float(res[0]), bool(res[1])
+
     def _localize_worker(self, from_auto: bool = False) -> None:
         try:
             t0 = time.monotonic()
             used_charger_prior: str | None = None
             match = None
+
+            # Evaluate current/saved pose first so a weak match NEVER overrides a valid pose.
+            cur_score, cur_free = self._score_current_pose_against_scan()
+            cur_valid = bool(cur_free and cur_score is not None and cur_score >= DEFAULT_VERIFY_MIN_SCORE)
 
             with self._lock:
                 now = time.monotonic()
@@ -1156,6 +1202,12 @@ class TrackMateApiNode(Node):
                 if self._localize_cancel.is_set():
                     return
                 if match is None:
+                    if cur_valid:
+                        self.get_logger().info(
+                            f'LiDAR scan-match had insufficient rays — keeping verified current pose '
+                            f'(score={cur_score:.3f})'
+                        )
+                        return
                     self._fallback_amcl_global_localization(
                         'LiDAR scan-match had insufficient scan rays', from_auto=from_auto
                     )
@@ -1163,16 +1215,44 @@ class TrackMateApiNode(Node):
 
             wx, wy, wyaw, score, margin = match
             elapsed = time.monotonic() - t0
-            if used_charger_prior is None:
-                low_score = score < self.min_scan_match_score
-                ambiguous = margin < self.min_scan_match_margin
-                if low_score or ambiguous:
-                    self._fallback_amcl_global_localization(
-                        f'LiDAR scan-match below gate (score={score:.3f} < {self.min_scan_match_score:.2f} '
-                        f'or margin={margin:.3f} < {self.min_scan_match_margin:.2f})',
-                        from_auto=from_auto,
+            cand = ScanMatchResult(
+                x=wx,
+                y=wy,
+                yaw=wyaw,
+                score=score,
+                margin=margin,
+                on_free_cell=(
+                    self._scan_matcher.is_free_world(wx, wy)
+                    if (self._scan_matcher is not None and self._scan_matcher.ready)
+                    else True
+                ),
+                scope='room_scoped' if used_charger_prior else 'full_house',
+            )
+
+            min_sc = self.charger_min_scan_match_score if used_charger_prior else self.min_scan_match_score
+            min_mg = 0.06 if used_charger_prior else self.min_scan_match_margin
+            accept, decision_reason = evaluate_auto_localize_override(
+                candidate=cand,
+                current_score=cur_score if from_auto else None,
+                current_on_free_cell=cur_free if from_auto else False,
+                min_score=min_sc,
+                min_margin=min_mg,
+                verify_min_score=DEFAULT_VERIFY_MIN_SCORE,
+                min_improvement=DEFAULT_OVERRIDE_MIN_IMPROVEMENT,
+            )
+            if not accept:
+                if cur_valid and from_auto:
+                    self.get_logger().info(
+                        f'Auto-localize skipped override ({decision_reason}): keeping verified pose '
+                        f'(cur_score={cur_score:.3f}, cand_score={score:.3f}, cand_margin={margin:.3f})'
                     )
                     return
+                self._fallback_amcl_global_localization(
+                    f'LiDAR scan-match rejected ({decision_reason}: score={score:.3f} < {min_sc:.2f} '
+                    f'or margin={margin:.3f} < {min_mg:.2f})',
+                    from_auto=from_auto,
+                )
+                return
 
             self._publish_initial_pose(wx, wy, wyaw)
 

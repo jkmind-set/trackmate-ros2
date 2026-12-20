@@ -293,6 +293,7 @@ def launch_setup(context):
             output='screen',
             parameters=[{
                 'rooms_yaml': rooms_yaml,
+                'map_yaml': map_yaml,
                 'patrol_policy_yaml': patrol_policy_yaml,
                 'api_status_url': f'http://127.0.0.1:{api_port}/api/status',
                 'battery_stale_sec': 15.0,
