@@ -1,0 +1,106 @@
+# TrackMate Hardware & Dual-Compute Architecture
+
+> **Status:** Base Raspberry Pi 5 navigation, safety, voice, and chess stack is live in production. **Jetson Orin Nano Super** vision coprocessor architecture is locked; **JetPack and NVMe/storage setup are pending**. Future onboard manipulator arm is planned. No driving or safety defaults are changed by this architecture.
+
+---
+
+## 1. Dual-Compute Architecture (Pi 5 Boss + Jetson Vision GPU)
+
+TrackMate uses a strict **single-boss / isolated-coprocessor** split so heavy GPU vision workloads never compete with real-time navigation, motor safety, or voice control:
+
+```text
+                       Single Battery Pack (per-rail fused)
+              ┌───────────────────────┼────────────────────────┐
+              ▼                       ▼                        ▼
+      7.4 V (Fused)              5 V (Fused)             12 V (Fused)
+  ┌───────────────────┐     ┌───────────────────┐    ┌────────────────────────┐
+  │ Motors (STM32)    │     │ Raspberry Pi 5    │    │ Jetson Orin Nano Super │
+  │ + Separate Fused  │     │ (16 GB · Boss)    │    │ (Vision GPU Only)      │
+  │   7.4 V Arm Rail  │     │                   │    │ [JetPack/storage TBD]  │
+  └─────────▲─────────┘     │ • Nav2 / AMCL     │    │                        │
+            │               │ • SCLiDAR (USB)   │    │ • Aurora 930 Pro       │
+     USB Serial / Control   │ • RRCLite STM32   │◀──▶│   (USB 3 → Jetson)     │
+            └───────────────│ • Safety Guards   │Eth │ • GPU Vision / Depth   │
+                            │ • Voice / Chess   │ROS2│ • Eye-in-Hand Targets  │
+                            │ • Future Arm Ctrl │    │                        │
+                            └───────────────────┘    └────────────────────────┘
+```
+
+### Role Split & Fault Isolation
+| Node / Subsystem | Owner | Interface | Notes |
+| --- | --- | --- | --- |
+| **Nav2, AMCL, Pose-Drift Guard, Doorway Waypoints** | **Raspberry Pi 5 (Boss)** | Local ROS 2 Humble (`MentorPi` Docker) | Sole owner of localization and path planning |
+| **SCLiDAR (`M1CT_D2`, `/scan_raw`)** | **Raspberry Pi 5 (Boss)** | Direct USB serial (`/dev/ldlidar`) | Real-time 360° laser scan for AMCL & costmaps |
+| **RRCLite STM32 Controller (Motors, Encoders, IMU, Battery)** | **Raspberry Pi 5 (Boss)** | Direct USB serial (`/dev/rrc`) | Sole owner of `cmd_vel` and hardware telemetry |
+| **Safety & Guardrails** (`cmd_vel_watchdog`, `rumi_cmd_vel_guard`, `rumi_room_nav_guard`, low-battery watchdog) | **Raspberry Pi 5 (Boss)** | Local ROS 2 + host systemd | Fail-closed defaults (`enable_rumi_driving:=false`, 9-topic read-only rosbridge) |
+| **Voice & Chess** (`trackmate-voice.service`, WonderEcho, PTE, Chess Arbitrator, Stockfish) | **Raspberry Pi 5 (Boss)** | Host systemd + USB audio/serial | Independent of Docker and independent of Jetson |
+| **Future Onboard Arm Control** | **Raspberry Pi 5 (Boss)** | Direct arm control bus + separate fused 7.4 V servo rail | Pi 5 owns all motion execution and safety limits |
+| **Aurora 930 Pro RGB-D Camera** | **Jetson Orin Nano Super** | **USB 3 directly to Jetson** *(planned migration from Pi 5)* | Frees Pi 5 USB bus/power and feeds GPU directly |
+| **GPU Vision / Perception** (detection, depth, future eye-in-hand & chess board vision) | **Jetson Orin Nano Super** | **Ethernet ROS 2 Humble** (`Pi 5 ↔ Jetson`) | Publishes vision/camera topics over dedicated point-to-point Ethernet |
+
+### Hard Safety Invariant
+- **Jetson crash = vision stops, driving stays 100% safe.**
+- The Jetson has **zero** direct motor, STM32, LiDAR, or arm-actuator authority. If the Jetson hangs, reboots, loses power, or disconnects from Ethernet, the Pi 5 continues operating Nav2, LiDAR obstacle avoidance, watchdogs, E-STOP, voice, and chess without interruption.
+
+---
+
+## 2. Single-Battery Multi-Rail Power Architecture
+
+TrackMate is powered from **one shared battery pack** distributed into dedicated, independently **fused** rails:
+
+| Rail | Voltage | Powered Loads | Protection & Isolation |
+| --- | --- | --- | --- |
+| **Drive Motors Rail** | **7.4 V** | Chassis DC geared drive motors via RRCLite STM32 | Dedicated inline fuse |
+| **Future Arm Servos Rail** | **7.4 V** *(separate rail)* | Future onboard manipulator arm servos | **Separate fused 7.4 V rail** isolated from Pi 5 / Jetson compute rails to prevent servo stall/inrush brownouts |
+| **Pi 5 Compute Rail** | **5 V** (regulated) | Raspberry Pi 5 (16 GB), NVMe SSD, SCLiDAR, STM32 logic, WonderEcho audio | Dedicated inline fuse; independent of 12 V GPU and arm servo rails |
+| **Jetson Compute Rail** | **12 V** (regulated) | Jetson Orin Nano Super DC power input | Dedicated inline fuse; Jetson fault or shutdown never drags down Pi 5 5 V rail |
+
+*(All power rails share a common ground reference and per-rail overcurrent fuses. Do not alter existing charging/battery safety guards: start patrol `>= 40%`, abort-to-study `<= 20%`, Pi-side low-battery auto-shutdown `<= 15%` sustained 60 s.)*
+
+---
+
+## 3. Mechanical Deck & Expansion Mounting Plate
+
+| Structure | Dimensions | Mounting & Clearance Notes |
+| --- | --- | --- |
+| **TrackMate Chassis Top Deck** | **`100 × 200 mm`** | Base MentorPi suspended tracked aluminum deck (`278 × 195 × 182 mm` overall chassis) |
+| **Upper Expansion Plate** | **`148 × 228 mm`** | **Raised `~30 mm`** above the `100 × 200 mm` chassis deck on standoffs |
+
+- The raised `~30 mm` gap between the `100 × 200 mm` deck and `148 × 228 mm` upper plate provides clean routing space for per-rail power distribution, inline fuses, DC-DC converters (`5 V` / `12 V`), and Pi 5 ↔ Jetson Ethernet cabling.
+- Mounting layout must preserve an unobstructed 360° horizontal plane for the SCLiDAR (`M1CT_D2`) so AMCL scan-matching and Nav2 obstacle marking are never occluded.
+
+---
+
+## 4. Future Manipulator Arm (Onboard TrackMate)
+
+- **Mounting:** Mounted directly **on TrackMate** (supported by the `148 × 228 mm` raised expansion plate).
+- **Eye-in-Hand Camera:** The **Aurora 930 Pro** RGB-D camera will mount **eye-in-hand above the gripper**, connecting via **USB 3 to the Jetson Orin Nano Super** — providing both mobile room look-around (with pitch/pan mobility from the arm) and close-up manipulation/board-vision viewpoints.
+- **Actuation & Safety:**
+  - Servos run on their own **separate fused 7.4 V rail** off the single main battery.
+  - **Raspberry Pi 5 controls the arm** (kinematics, joint limits, E-STOP integration); the Jetson remains strictly vision-only and supplies target/object coordinates over Ethernet ROS 2 Humble.
+
+---
+
+## 5. Confirmed Current Baseline (Live on TrackMate Today)
+
+| Component | Current Live Hardware |
+| --- | --- |
+| **Primary Host (Boss)** | Raspberry Pi 5, arm64, 16 GB RAM, Debian Bookworm (`6.12.119+rpt-rpi-2712`), hostname `trackmate`, 5 GHz Wi-Fi (`SG` regdom) + Tailscale |
+| **Storage (Pi 5)** | Lexar NM610 PRO 500 GB NVMe SSD (PCIe boot, microSD removed) |
+| **Vision Coprocessor** | **NVIDIA Jetson Orin Nano Super** — *architecture locked; JetPack & storage setup pending* |
+| **Robot Controller** | RRCLite STM32 (`/dev/ttyACM0` → `/dev/rrc`) |
+| **LiDAR** | SCLiDAR `M1CT_D2` (`/dev/ttyUSB0` → `/dev/ldlidar`, ~10 Hz `/scan_raw`) |
+| **Depth Camera** | Aurora 930 Pro (`3251:1930`, currently on Pi 5 USB; migrating to Jetson USB 3) |
+| **Voice / Audio** | WonderEcho Pro (`/dev/ttyUSB1` → `/dev/wonderecho`, ALSA `card 2`) |
+| **Battery** | 7.4 V 2S 5000 mAh LiPo with BMS (`6.90 V` cutoff – `8.40 V` full charge) |
+
+---
+
+## 6. Pending Bringup Checklist (Jetson Orin Nano Super)
+
+- [ ] Flash **JetPack** and configure Jetson **NVMe / storage** *(pending)*
+- [ ] Configure dedicated **Pi 5 ↔ Jetson Ethernet** link (static subnet, ROS 2 Humble DDS domain/peer config)
+- [ ] Migrate **Aurora 930 Pro** onto **Jetson USB 3** and publish RGB-D topics to Pi 5 over Ethernet
+- [ ] Verify fault isolation: kill/unplug Jetson mid-session and confirm Pi 5 Nav2, LiDAR, watchdogs, voice, and E-STOP stay unaffected
+- [ ] Fabricate/mount **`148 × 228 mm`** plate raised **`~30 mm`** over the **`100 × 200 mm`** deck with fused `7.4 V` / `5 V` / `12 V` power distribution
+- [ ] Integrate future onboard arm (separate fused `7.4 V` servo rail, Pi 5 control, Aurora eye-in-hand above gripper)

@@ -24,26 +24,29 @@ Voice/Text → LLM planner → Task manager → Nav2 / Vision / Motion → Mento
 
 ## Confirmed hardware
 
-**Product:** Hiwonder MentorPi (Suspended Tracked Chassis / Depth Camera Edition).
+**Product:** Hiwonder MentorPi (Suspended Tracked Chassis / Depth Camera Edition). Full dual-compute, power-rail, and mechanical expansion specs live in [docs/HARDWARE.md](docs/HARDWARE.md).
 
 | Component | Hardware |
 | --- | --- |
-| Primary host | Raspberry Pi 5 motherboard, arm64, 16 GB RAM (Debian Bookworm / Raspberry Pi OS, kernel `6.12.119+rpt-rpi-2712`, Sep 2026 NVMe-first EEPROM `BOOT_ORDER=0xf416`) |
-| Robot controller | RRCLite STM32 controller for real-time PID motor drive, low-level sensing, and power management |
-| Chassis | Suspended tracked chassis with spring/damping suspension; all-metal anodized aluminum; 278 × 195 × 182 mm (L × W × H); 1.88 kg net |
+| Primary host (Boss) | Raspberry Pi 5 motherboard, arm64, 16 GB RAM (Debian Bookworm / Raspberry Pi OS, kernel `6.12.119+rpt-rpi-2712`, NVMe-first EEPROM `BOOT_ORDER=0xf416`, hostname `trackmate`). Owns Nav2, AMCL, LiDAR, STM32, safety guards/watchdogs, voice, chess, and future arm control. |
+| Vision GPU coprocessor *(planned — JetPack/storage pending)* | **NVIDIA Jetson Orin Nano Super** (vision-only GPU coprocessor). Aurora 930 Pro connects via **USB 3 to Jetson**, linked over **Ethernet ROS 2 Humble (`Pi 5 ↔ Jetson`)**. Fault-isolated: **Jetson crash = vision stops, driving stays safe**. |
+| Robot controller | RRCLite STM32 controller (`/dev/rrc`) for real-time PID motor drive, low-level sensing, and power management |
+| Chassis & expansion deck | Suspended tracked chassis (`278 × 195 × 182 mm`, 1.88 kg net); **`100 × 200 mm`** top deck with planned **`148 × 228 mm`** expansion plate raised **`~30 mm`** |
 | Motors and encoders | Hall-coded DC geared motors with AB-phase incremental Hall-effect encoders for closed-loop wheel odometry |
-| Depth camera | Aurora 930 Pro RGB/IR/depth camera (`DEPTH_CAMERA_TYPE=aurora`) for point clouds and VSLAM |
-| LiDAR | SCLiDAR (`M1CT_D2` / `LIDAR_TYPE=sclidar`, compatible with Oradar MS200) 360° LiDAR (~10 Hz on `/scan_raw`) for 2D SLAM and Nav2 obstacle clearance |
-| Voice / Audio | WonderEcho USB voice recognition & audio module (`/dev/ttyUSB1` + USB audio) |
-| Battery | Upgraded 7.4 V 2S, 5000 mAh LiPo battery with BMS (`6.90 V` cutoff – `8.40 V` full charge; ~2+ hours active runtime, upgraded from stock 2200 mAh) |
-| Storage | Lexar NM610 PRO 500 GB NVMe SSD (standalone PCIe boot, microSD removed) |
-| Networking | Dual-band Wi-Fi and Ethernet |
-| Control interfaces | WonderROS iOS/Android app, **[rasp-display](https://github.com/jkmind-set/rasp-display)** 480×320 desk touchscreen companion, gamepad/handle, PC remote desktop, VNC, RViz2, or SSH |
-| Product software | Raspberry Pi OS or Ubuntu 22.04 LTS host running the `MentorPi` ROS 2 Humble Docker container |
+| Depth camera | Aurora 930 Pro RGB/IR/depth camera (`DEPTH_CAMERA_TYPE=aurora`; currently on Pi 5 USB, migrating to **Jetson USB 3** and future **eye-in-hand mount above gripper**) |
+| LiDAR | SCLiDAR (`M1CT_D2` / `LIDAR_TYPE=sclidar`, `/dev/ldlidar`) 360° LiDAR (~10 Hz on `/scan_raw`) for 2D SLAM and Nav2 obstacle clearance |
+| Voice / Audio | WonderEcho Pro USB voice & audio module (`/dev/wonderecho` + ALSA `card 2`), driven by host-side [trackmate-voice](https://github.com/jkmind-set/trackmate-voice) on Pi 5 |
+| Battery & power rails | Single 7.4 V 2S 5000 mAh LiPo pack (`6.90 V` – `8.40 V`); expansion power distribution splits one battery into independently **fused rails**: **7.4 V** motors + separate **7.4 V** future arm servos, **5 V** Pi 5, **12 V** Jetson |
+| Future arm *(planned)* | Mounted **on TrackMate** (raised plate), **Aurora eye-in-hand above gripper**, servos on **separate fused 7.4 V rail**, controlled by **Pi 5** |
+| Storage | Pi 5: Lexar NM610 PRO 500 GB NVMe SSD (PCIe boot, microSD removed); Jetson JetPack/storage setup pending |
+| Networking | 5 GHz Wi-Fi (`SG`), Tailscale, and dedicated Pi 5 ↔ Jetson Ethernet (planned) |
+| Control interfaces | WonderROS iOS/Android app, **[rasp-display](https://github.com/jkmind-set/rasp-display)** 480×320 desk touchscreen companion, **[trackmate-app](https://github.com/jkmind-set/trackmate-app)**, gamepad/handle, RViz2, or SSH |
+| Product software | Raspberry Pi OS host running the `MentorPi` ROS 2 Humble Docker container |
 | Programming languages | Python and C/C++ |
-| Package weight and dimensions | Approximately 3.2 kg; 397 × 244 × 220 mm (L × W × H) |
 
 The LFD-01 anti-jam servo is for the monocular pan-tilt tier and is **not included** with this fixed-bracket Aurora 930 Pro model.
+
+See [docs/HARDWARE.md](docs/HARDWARE.md) for the full dual-compute diagram, single-battery fused rail specs, and deck/plate dimensions.
 
 ## Workspace Architecture (`src/`)
 
@@ -167,7 +170,7 @@ ros2 launch slam rtabmap_slam.launch.py
 
 #### Automatic Room Discovery & Pose Persistence
 - **Last-pose persistence:** `trackmate_api` periodically saves converged AMCL poses to `/home/ubuntu/.trackmate_last_pose.yaml`; launching `house_nav.launch.py` with `start_room:=auto` resumes from that saved pose.
-- **Instant LiDAR localization (`POST /api/localize` / `auto_localize:=true`):** Performs coarse-to-fine 2D correlative scan-matching against `maps/house.pgm` using a Gaussian wall distance field and dual-point ray-consistency check (~0.1 s on Pi 5). Matches are gated on both confidence score (`>= 0.60`) and separation margin over the runner-up peak (`>= 0.05`); ambiguous or low-confidence scans fall back safely to AMCL `/reinitialize_global_localization` instead of seeding a false pose.
+- **Instant LiDAR localization (`POST /api/localize` / `auto_localize:=true`) & pose-drift guard:** Performs coarse-to-fine 2D correlative scan-matching against `maps/house.pgm` using a Gaussian wall distance field and dual-point ray-consistency check (~0.3 s on Pi 5). Full-house overrides are strictly gated (`score >= 0.72` and `margin >= 0.08`, protecting valid poses from weak/ambiguous overrides), with `/initialpose` zero-timestamp publishing and pre-flight verification before patrol legs. Straight-crossing doorway transit waypoints (`doorways:` in `house_rooms.yaml`) align TrackMate perpendicular before crossing low threshold strips.
 
 ### Companion Display Integration (`rasp-display`)
 
@@ -211,11 +214,16 @@ ros2 launch large_models vllm_navigation.launch.py map:=map_01
 
 ## Roadmap
 
+Full details in [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/HARDWARE.md](docs/HARDWARE.md).
+
 - [x] Establish repository packages for the confirmed ROS 2 Humble platform
 - [x] Chassis bringup and teleop (`bringup`, `controller`, `peripherals`)
 - [x] SLAM mapping (`slam` — autonomous 2D frontier exploration + whole-house map & 3D RTAB-Map)
-- [x] Nav2 autonomous navigation (`house_nav.launch.py`, named rooms, instant LiDAR localization, tank-tuned DWB)
+- [x] Nav2 autonomous navigation (`house_nav.launch.py`, named rooms, instant LiDAR localization, tank-tuned DWB, straight doorway crossing waypoints)
 - [x] Desk companion display integration (`trackmate_api` ↔ [rasp-display](https://github.com/jkmind-set/rasp-display))
-- [x] Vision nodes (`yolov5_ros2`, `app`, `example`)
-- [x] LLM / VLLM task planner baseline (`large_models`)
-- [ ] Custom TrackMate end-to-end voice task manager integration
+- [x] Onboard voice, PTE drills, and offline chess ([trackmate-voice](https://github.com/jkmind-set/trackmate-voice))
+- [x] Guarded Rumi embodiment Steps 1–4, server-side patrol policy (`enable_rumi_driving:=false` default), and pose-drift / scan-match guard
+- [ ] **Jetson Orin Nano Super** vision GPU coprocessor bringup *(JetPack/storage setup pending; Aurora USB 3 → Jetson, Ethernet ROS 2 Humble `Pi 5 ↔ Jetson`, fault-isolated vision-only)*
+- [ ] Single-battery fused multi-rail power distribution (`7.4 V` motors/arm, `5 V` Pi 5, `12 V` Jetson) and `148 × 228 mm` raised (`~30 mm`) deck plate
+- [ ] Auto-charging dock (prerequisite before enabling self-initiated patrols)
+- [ ] Future onboard manipulator arm on TrackMate (Aurora eye-in-hand above gripper, separate fused `7.4 V` servo rail, Pi 5 control)
