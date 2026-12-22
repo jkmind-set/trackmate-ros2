@@ -1,0 +1,35 @@
+[Unit]
+Description=TrackMate Frozen-Map House Nav2 + Companion API (MentorPi Docker)
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=pi
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+
+# 1. Wait for MentorPi Docker container to be running (cold boot safe)
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 30); do [ "$(docker inspect -f {{.State.Running}} MentorPi 2>/dev/null)" = "true" ] && exit 0; docker start MentorPi >/dev/null 2>&1 || true; sleep 1; done; exit 1'
+
+# 2. Stop any lingering ROS processes (leading '-' tolerates .stop_ros.sh SIGKILL exit 137)
+ExecStartPre=-/usr/bin/docker exec -u ubuntu MentorPi /home/ubuntu/.stop_ros.sh
+
+# 3. Clear stale FastRTPS shared-memory locks before starting Nav2
+ExecStartPre=/usr/bin/docker exec -u ubuntu MentorPi /bin/bash -c 'sleep 1; rm -f /dev/shm/fastrtps_* 2>/dev/null || true'
+
+# 4. Run frozen-map Nav2 + AMCL + instant LiDAR room discovery + trackmate_api in foreground
+ExecStart=/usr/bin/docker exec -u ubuntu -w /home/ubuntu/ros2_ws MentorPi /bin/bash -c 'source /home/ubuntu/ros2_ws/.robotrc >/dev/null 2>&1; exec ros2 launch slam house_nav.launch.py map_name:=house start_room:=auto auto_localize:=true enable_local_camera:=false'
+
+# Cleanly tear down container ROS nodes when service stops
+ExecStop=-/usr/bin/docker exec -u ubuntu MentorPi /home/ubuntu/.stop_ros.sh
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

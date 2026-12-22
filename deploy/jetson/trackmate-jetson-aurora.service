@@ -1,0 +1,17 @@
+[Unit]
+Description=TrackMate Aurora 930 Pro Camera Driver (Jetson ROS 2 Jazzy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=johnk
+Group=plugdev
+Restart=always
+RestartSec=5
+ExecStart=/bin/bash -lc "source /opt/ros/jazzy/setup.bash && source /home/johnk/aurora_ws/install/setup.bash && exec ros2 launch /home/johnk/aurora_ws/trackmate_aurora_launch.py"
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
