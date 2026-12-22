@@ -1,6 +1,6 @@
 [Unit]
 Description=TrackMate Aurora 930 Pro Camera Driver (Jetson ROS 2 Jazzy)
-After=network-online.target
+After=network-online.target NetworkManager-wait-online.service
 Wants=network-online.target
 
 [Service]
@@ -9,6 +9,8 @@ User=johnk
 Group=plugdev
 Restart=always
 RestartSec=5
+# Wait up to 20s for direct Pi 5 Ethernet (enP8p1s0) IPv4 so FastDDS binds 10.42.0.2 on cold boot
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 20); do ip -4 addr show dev enP8p1s0 2>/dev/null | grep -q "inet " && exit 0; sleep 1; done; exit 0'
 ExecStart=/bin/bash -lc "source /opt/ros/jazzy/setup.bash && source /home/johnk/aurora_ws/install/setup.bash && exec ros2 launch /home/johnk/aurora_ws/trackmate_aurora_launch.py"
 StandardOutput=journal
 StandardError=journal

@@ -1,0 +1,7 @@
+#!/bin/bash
+# Rebind FastDDS to enP8p1s0 whenever the direct Pi 5 Ethernet link comes up
+IFACE="$1"
+ACTION="$2"
+if [ "$IFACE" = "enP8p1s0" ] && [ "$ACTION" = "up" ]; then
+    systemctl try-restart trackmate-jetson-aurora.service
+fi
