@@ -12,6 +12,7 @@ def launch_setup(context):
     sim = LaunchConfiguration('sim', default='true').perform(context)
     use_joy = LaunchConfiguration('use_joy', default='true').perform(context)
     use_depth_camera = LaunchConfiguration('use_depth_camera', default='false')
+    enable_local_camera = LaunchConfiguration('enable_local_camera', default='true')
     camera_rgb_only = LaunchConfiguration('camera_rgb_only', default='false').perform(context)
     master_name = LaunchConfiguration('master_name', default='/').perform(context)
     robot_name = LaunchConfiguration('robot_name', default='/').perform(context)
@@ -24,6 +25,7 @@ def launch_setup(context):
     depth_camera_name_arg = DeclareLaunchArgument('depth_camera_name', default_value=depth_camera_name)
     use_joy_arg = DeclareLaunchArgument('use_joy', default_value=use_joy)
     use_depth_camera_arg = DeclareLaunchArgument('use_depth_camera', default_value=use_depth_camera)
+    enable_local_camera_arg = DeclareLaunchArgument('enable_local_camera', default_value=enable_local_camera)
     camera_rgb_only_arg = DeclareLaunchArgument('camera_rgb_only', default_value=camera_rgb_only)
     action_name_arg = DeclareLaunchArgument('action_name', default_value=action_name)
 
@@ -81,6 +83,7 @@ def launch_setup(context):
             'rgbd_enable': depth_aux_enable,
             'point_cloud_enable': depth_aux_enable,
         }.items(),
+        condition=IfCondition(enable_local_camera),
     )
 
     lidar_launch = IncludeLaunchDescription(
@@ -120,6 +123,7 @@ def launch_setup(context):
             depth_camera_name_arg,
             use_joy_arg,
             use_depth_camera_arg,
+            enable_local_camera_arg,
             camera_rgb_only_arg,
             action_name_arg,
             controller_launch,

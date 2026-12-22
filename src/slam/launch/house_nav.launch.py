@@ -56,6 +56,7 @@ def launch_setup(context):
     api_port = int(LaunchConfiguration('api_port', default='8090').perform(context))
     api_token = LaunchConfiguration('api_token', default=os.environ.get('TRACKMATE_API_TOKEN', '')).perform(context)
     enable_camera_stream = LaunchConfiguration('enable_camera_stream', default='true').perform(context)
+    enable_local_camera = LaunchConfiguration('enable_local_camera', default='true').perform(context)
     camera_stream_port = int(LaunchConfiguration('camera_stream_port', default='8080').perform(context))
     camera_rgb_only = LaunchConfiguration('camera_rgb_only', default='true').perform(context)
     enable_rosbridge = LaunchConfiguration('enable_rosbridge', default='true').perform(context)
@@ -127,6 +128,7 @@ def launch_setup(context):
         launch_arguments={
             'sim': sim,
             'use_joy': use_joy,
+            'enable_local_camera': enable_local_camera,
             'camera_rgb_only': camera_rgb_only,
             'master_name': master_name,
             'robot_name': robot_name,
@@ -397,6 +399,7 @@ def launch_setup(context):
         DeclareLaunchArgument('api_port', default_value='8090'),
         DeclareLaunchArgument('api_token', default_value=os.environ.get('TRACKMATE_API_TOKEN', '')),
         DeclareLaunchArgument('enable_camera_stream', default_value='true'),
+        DeclareLaunchArgument('enable_local_camera', default_value='true'),
         DeclareLaunchArgument('camera_stream_port', default_value='8080'),
         DeclareLaunchArgument('camera_rgb_only', default_value='true'),
         DeclareLaunchArgument('enable_rosbridge', default_value='true'),
