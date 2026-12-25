@@ -1,6 +1,6 @@
 # TrackMate Hardware & Dual-Compute Architecture
 
-> **Status:** Base Raspberry Pi 5 navigation, safety, voice, and chess stack is live in production. **Jetson Orin Nano Super** vision coprocessor architecture is locked (**JetPack 7.2.1 / Jetson Linux 39.2.1** Ubuntu 24.04 USB installer ready, **Samsung 990 PRO 1 TB NVMe** acquired, **ROS 2 Jazzy native** chosen with **ROS 2 Humble Docker** as optional fallback; hardware delivery & install pending). Future onboard manipulator arm is planned. No driving or safety defaults are changed by this architecture.
+> **Status:** Base Raspberry Pi 5 navigation, safety, voice, and chess stack is live in production. **Jetson Orin Nano Super** (`trackmate-jetson`) vision coprocessor is **live** on **L4T R39.2.2 / JetPack 7.2** (Ubuntu 24.04 headless `multi-user.target`, `MAXN_SUPER`, **Samsung 990 PRO 1 TB NVMe**, **ROS 2 Jazzy native**), running Aurora 930 Pro natively on Jetson USB 3 over a dedicated **1 Gbps Ethernet** link to Pi 5. Physical deck/power-rail mounting and future onboard manipulator arm remain pending. No driving or safety defaults are changed by this architecture.
 
 ---
 
@@ -16,7 +16,7 @@ TrackMate uses a strict **single-boss / isolated-coprocessor** split so heavy GP
   ┌───────────────────┐     ┌───────────────────┐    ┌────────────────────────┐
   │ Motors (STM32)    │     │ Raspberry Pi 5    │    │ Jetson Orin Nano Super │
   │ + Separate Fused  │     │ (16 GB · Boss)    │    │ (Vision GPU Only)      │
-  │   7.4 V Arm Rail  │     │                   │    │ [JetPack/storage TBD]  │
+  │   7.4 V Arm Rail  │     │                   │    │ (L4T R39.2.2 · Jazzy)  │
   └─────────▲─────────┘     │ • Nav2 / AMCL     │    │                        │
             │               │ • SCLiDAR (USB)   │    │ • Aurora 930 Pro       │
      USB Serial / Control   │ • RRCLite STM32   │◀──▶│   (USB 3 → Jetson)     │
@@ -35,7 +35,7 @@ TrackMate uses a strict **single-boss / isolated-coprocessor** split so heavy GP
 | **Safety & Guardrails** (`cmd_vel_watchdog`, `rumi_cmd_vel_guard`, `rumi_room_nav_guard`, low-battery watchdog) | **Raspberry Pi 5 (Boss)** | Local ROS 2 + host systemd | Fail-closed defaults (`enable_rumi_driving:=false`, 9-topic read-only rosbridge) |
 | **Voice & Chess** (`trackmate-voice.service`, WonderEcho, PTE, Chess Arbitrator, Stockfish) | **Raspberry Pi 5 (Boss)** | Host systemd + USB audio/serial | Independent of Docker and independent of Jetson |
 | **Future Onboard Arm Control** | **Raspberry Pi 5 (Boss)** | Direct arm control bus + separate fused 7.4 V servo rail | Pi 5 owns all motion execution and safety limits |
-| **Aurora 930 Pro RGB-D Camera** | **Jetson Orin Nano Super** | **USB 3 directly to Jetson** *(planned migration from Pi 5)* | Frees Pi 5 USB bus/power and feeds GPU directly |
+| **Aurora 930 Pro RGB-D Camera** | **Jetson Orin Nano Super** | **USB 3 directly to Jetson** *(live; temporary Pi 5 USB fallback via `trackmate-aurora-mode demo`)* | Frees Pi 5 USB bus/power and feeds GPU directly |
 | **GPU Vision / Perception** (detection, depth, future eye-in-hand & chess board vision) | **Jetson Orin Nano Super** | **Ethernet ROS 2** (`Pi 5 Humble ↔ Jetson Jazzy native`; Humble Docker optional fallback) | Publishes vision/camera topics over dedicated point-to-point Ethernet |
 
 ### Hard Safety Invariant
@@ -87,22 +87,22 @@ TrackMate is powered from **one shared battery pack** distributed into dedicated
 | --- | --- |
 | **Primary Host (Boss)** | Raspberry Pi 5, arm64, 16 GB RAM, Debian Bookworm (`6.12.119+rpt-rpi-2712`), hostname `trackmate`, 5 GHz Wi-Fi (`SG` regdom) + Tailscale |
 | **Storage (Pi 5)** | Lexar NM610 PRO 500 GB NVMe SSD (PCIe boot, microSD removed) |
-| **Vision Coprocessor** | **NVIDIA Jetson Orin Nano Super** — *JetPack 7.2.1 (L4T 39.2.1, Ubuntu 24.04) USB installer ready, Samsung 990 PRO 1 TB NVMe acquired, ROS 2 Jazzy native chosen (Humble Docker optional fallback); awaiting board delivery* |
+| **Vision Coprocessor** | **NVIDIA Jetson Orin Nano Super** (`trackmate-jetson`) — **L4T R39.2.2 / JetPack 7.2** (`6.8.12-1029-tegra`, Ubuntu 24.04 headless `multi-user.target`, `MAXN_SUPER`), **Samsung 990 PRO 1 TB NVMe**, **ROS 2 Jazzy native**, 5 GHz Wi-Fi (`SG`), SSH key-only + Tailscale, dedicated 1 Gbps Ethernet to Pi 5 |
 | **Robot Controller** | RRCLite STM32 (`/dev/ttyACM0` → `/dev/rrc`) |
 | **LiDAR** | SCLiDAR `M1CT_D2` (`/dev/ttyUSB0` → `/dev/ldlidar`, ~10 Hz `/scan_raw`) |
-| **Depth Camera** | Aurora 930 Pro (`3251:1930`, currently on Pi 5 USB; migrating to Jetson USB 3) |
+| **Depth Camera** | Aurora 930 Pro (`3251:1930`, **live on Jetson USB 3** via `trackmate-jetson-aurora.service`; temporary Pi 5 USB fallback via `trackmate-aurora-mode demo`) |
 | **Voice / Audio** | WonderEcho Pro (`/dev/ttyUSB1` → `/dev/wonderecho`, ALSA `card 2`) |
 | **Battery** | 7.4 V 2S 5000 mAh LiPo with BMS (`6.90 V` cutoff – `8.40 V` full charge) |
 
 ---
 
-## 6. Pending Bringup Checklist (Jetson Orin Nano Super)
+## 6. Jetson Orin Nano Super Bringup Checklist
 
-- [x] Flash **JetPack 7.2.1 / Jetson Linux 39.2.1** ISO to 64 GB USB stick and acquire **Samsung 990 PRO 1 TB NVMe**
-- [ ] Install JetPack 7.2.1 onto Samsung 990 PRO NVMe (check QSPI firmware gate; DisplayPort adapter ready) and install **ROS 2 Jazzy native** *(ROS 2 Humble Docker optional fallback)*
-- [ ] Configure dedicated **Pi 5 ↔ Jetson Ethernet** link (static point-to-point subnet, cross-distro DDS `Pi 5 Humble ↔ Jetson Jazzy` verification)
-- [ ] Migrate **Aurora 930 Pro** onto **Jetson USB 3** and publish RGB-D/vision topics to Pi 5 over Ethernet
-- [ ] Verify fault isolation: kill/unplug Jetson mid-session and confirm Pi 5 Nav2, LiDAR, watchdogs, voice, and E-STOP stay unaffected
+- [x] Install **JetPack 7.2 / L4T R39.2.2** onto **Samsung 990 PRO 1 TB NVMe**, switch to headless `multi-user.target` (`MAXN_SUPER`), harden SSH key-only + Tailscale + 5 GHz Wi-Fi (`SG`), and install **ROS 2 Jazzy native**
+- [x] Configure dedicated **1 Gbps Pi 5 ↔ Jetson Ethernet** link (static point-to-point subnet, bidirectional cross-distro DDS `Pi 5 Humble ↔ Jetson Jazzy` verified)
+- [x] Migrate **Aurora 930 Pro** onto **Jetson USB 3** natively on ROS 2 Jazzy (`trackmate-jetson-aurora.service` + NetworkManager link-up dispatcher, streaming `/ascamera/camera_publisher/*` to Pi 5 `:8080`, reboot-survival verified) and add guarded local Pi 5 fallback (`trackmate-aurora-mode`)
+- [x] Verify stationary fault isolation: Jetson powered off leaves Pi 5 Nav2, LiDAR, watchdogs, 9-topic read-only rosbridge, and voice unaffected
+- [ ] Run full live Jetson-off Nav2 drive + Jetson-back-on camera recovery gate
 - [ ] Mount **`148 × 228 mm`** plate raised **`~30 mm`** over the **`100 × 200 mm`** deck with fused `7.4 V` / `5 V` / `12 V` power distribution (`12 V` boost converter + `5.5 × 2.5 mm` barrel + per-rail fuses)
 - [ ] Integrate future onboard arm (separate fused `7.4 V` servo rail, Pi 5 control, Aurora eye-in-hand above gripper)
 

@@ -22,13 +22,12 @@
 
 ## Upcoming Milestones
 
-### Phase A — Jetson Orin Nano Super Vision GPU Coprocessor *(Board Delivery & Install Pending)*
-- [x] **Prep Ready:** JetPack 7.2.1 / Jetson Linux 39.2.1 flashed to 64 GB USB stick; Samsung 990 PRO 1 TB NVMe acquired; stacking plates ordered.
-- [ ] **JetPack & Storage Bringup:** Install JetPack 7.2.1 onto Samsung 990 PRO NVMe (QSPI firmware check + DisplayPort adapter) and install **ROS 2 Jazzy native** *(ROS 2 Humble Docker optional fallback)*.
+### Phase A — Jetson Orin Nano Super Vision GPU Coprocessor *(Software & Camera Live; Mechanical Mounting Pending)*
+- [x] **JetPack & Storage Bringup:** L4T R39.2.2 / JetPack 7.2 installed on Samsung 990 PRO 1 TB NVMe, headless `multi-user.target`, `MAXN_SUPER`, SSH key-only + Tailscale + 5 GHz Wi-Fi (`SG`), **ROS 2 Jazzy native** installed.
+- [x] **Pi 5 ↔ Jetson Ethernet ROS 2 Link:** Dedicated 1 Gbps point-to-point Ethernet link between Pi 5 (boss, ROS 2 Humble) and Jetson (vision-only, ROS 2 Jazzy native) with bidirectional cross-distro DDS verified.
+- [x] **Aurora 930 Pro USB 3 Migration & Demo Fallback:** Native ROS 2 Jazzy Aurora driver running via `trackmate-jetson-aurora.service` (6 topics remapped to `/ascamera/camera_publisher/*`, cold-boot & Ethernet link-up recovery verified) + guarded Pi 5 local USB demo mode (`trackmate-aurora-mode`).
+- [ ] **Fault-Isolation Drive Gate:** Power off Jetson during live LiDAR-only Nav2 navigation, confirm camera pauses while driving succeeds, then power Jetson back on and verify automatic camera recovery.
 - [ ] **Power & Mechanical Expansion:** Mount `148 × 228 mm` expansion plate raised `~30 mm` above the `100 × 200 mm` chassis deck; wire single-battery fused rails (`7.4 V` motors, separate `7.4 V` arm rail, `5 V` Pi 5, `12 V` boost + `5.5 × 2.5 mm` barrel for Jetson).
-- [ ] **Pi 5 ↔ Jetson Ethernet ROS 2 Link:** Direct Ethernet link between Pi 5 (boss, ROS 2 Humble) and Jetson (vision-only, ROS 2 Jazzy native; Humble Docker fallback if needed).
-- [ ] **Aurora 930 Pro USB 3 Migration:** Move Aurora 930 from Pi 5 USB to Jetson USB 3; stream camera/depth/vision detections to Pi 5 over Ethernet.
-- [ ] **Fault-Isolation Gate:** Verify live that crashing/powering off Jetson stops vision cleanly while Pi 5 driving, Nav2, LiDAR, watchdogs, voice, and chess remain 100% safe and unaffected.
 
 ### Phase B — Onboard GPU Vision & Autonomy
 - [ ] **Real-Time GPU Perception (Jetson):** Local object/person detection, scene understanding, and camera-based chess board change detection (confirm-by-voice).

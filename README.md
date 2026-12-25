@@ -29,17 +29,17 @@ Voice/Text → LLM planner → Task manager → Nav2 / Vision / Motion → Mento
 | Component | Hardware |
 | --- | --- |
 | Primary host (Boss) | Raspberry Pi 5 motherboard, arm64, 16 GB RAM (Debian Bookworm / Raspberry Pi OS, kernel `6.12.119+rpt-rpi-2712`, NVMe-first EEPROM `BOOT_ORDER=0xf416`, hostname `trackmate`). Owns Nav2, AMCL, LiDAR, STM32, safety guards/watchdogs, voice, chess, and future arm control. |
-| Vision GPU coprocessor *(planned — awaiting delivery)* | **NVIDIA Jetson Orin Nano Super** (vision-only GPU coprocessor; **JetPack 7.2.1 / L4T 39.2.1** Ubuntu 24.04, **ROS 2 Jazzy native** with Humble Docker optional fallback, Samsung 990 PRO 1 TB NVMe). Aurora 930 Pro connects via **USB 3 to Jetson**, linked over **Ethernet ROS 2 (`Pi 5 Humble ↔ Jetson Jazzy`)**. Fault-isolated: **Jetson crash = vision stops, driving stays safe**. |
+| Vision GPU coprocessor | **NVIDIA Jetson Orin Nano Super** (`trackmate-jetson`, vision-only GPU coprocessor; **L4T R39.2.2 / JetPack 7.2**, Ubuntu 24.04 headless `multi-user.target`, `MAXN_SUPER`, **ROS 2 Jazzy native**, Samsung 990 PRO 1 TB NVMe, 5 GHz Wi-Fi `SG`, SSH key-only + Tailscale). Aurora 930 Pro runs natively on **Jetson USB 3** (`trackmate-jetson-aurora.service`), linked over dedicated **1 Gbps Ethernet ROS 2 (`Pi 5 Humble ↔ Jetson Jazzy`)**. Fault-isolated: **Jetson crash = vision stops, driving stays safe**. |
 | Robot controller | RRCLite STM32 controller (`/dev/rrc`) for real-time PID motor drive, low-level sensing, and power management |
 | Chassis & expansion deck | Suspended tracked chassis (`278 × 195 × 182 mm`, 1.88 kg net); **`100 × 200 mm`** top deck with planned **`148 × 228 mm`** expansion plate raised **`~30 mm`** |
 | Motors and encoders | Hall-coded DC geared motors with AB-phase incremental Hall-effect encoders for closed-loop wheel odometry |
-| Depth camera | Aurora 930 Pro RGB/IR/depth camera (`DEPTH_CAMERA_TYPE=aurora`; currently on Pi 5 USB, migrating to **Jetson USB 3** and future **eye-in-hand mount above gripper**) |
+| Depth camera | Aurora 930 Pro RGB/IR/depth camera (`DEPTH_CAMERA_TYPE=aurora`; live on **Jetson USB 3** remapped to `/ascamera/camera_publisher/*`, with temporary Pi 5 USB fallback via `trackmate-aurora-mode demo`; future **eye-in-hand mount above gripper**) |
 | LiDAR | SCLiDAR (`M1CT_D2` / `LIDAR_TYPE=sclidar`, `/dev/ldlidar`) 360° LiDAR (~10 Hz on `/scan_raw`) for 2D SLAM and Nav2 obstacle clearance |
 | Voice / Audio | WonderEcho Pro USB voice & audio module (`/dev/wonderecho` + ALSA `card 2`), driven by host-side [trackmate-voice](https://github.com/jkmind-set/trackmate-voice) on Pi 5 |
 | Battery & power rails | Single 7.4 V 2S 5000 mAh LiPo pack (`6.90 V` – `8.40 V`); expansion power distribution splits one battery into independently **fused rails**: **7.4 V** motors + separate **7.4 V** future arm servos, **5 V** Pi 5, **12 V** Jetson |
 | Future arm *(planned)* | Mounted **on TrackMate** (raised plate), **Aurora eye-in-hand above gripper**, servos on **separate fused 7.4 V rail**, controlled by **Pi 5** |
-| Storage | Pi 5: Lexar NM610 PRO 500 GB NVMe SSD (PCIe boot, microSD removed); Jetson: Samsung 990 PRO 1 TB NVMe SSD (JetPack 7.2.1 USB installer ready; install pending delivery) |
-| Networking | 5 GHz Wi-Fi (`SG`), Tailscale, and dedicated Pi 5 ↔ Jetson Ethernet (planned) |
+| Storage | Pi 5: Lexar NM610 PRO 500 GB NVMe SSD (PCIe boot, microSD removed); Jetson: Samsung 990 PRO 1 TB NVMe SSD (live `/` root) |
+| Networking | 5 GHz Wi-Fi (`SG`), Tailscale, and dedicated **1 Gbps Pi 5 ↔ Jetson Ethernet** link |
 | Control interfaces | WonderROS iOS/Android app, **[rasp-display](https://github.com/jkmind-set/rasp-display)** 480×320 desk touchscreen companion, **[trackmate-app](https://github.com/jkmind-set/trackmate-app)**, gamepad/handle, RViz2, or SSH |
 | Product software | Raspberry Pi OS host running the `MentorPi` ROS 2 Humble Docker container |
 | Programming languages | Python and C/C++ |
@@ -232,7 +232,7 @@ Full details in [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/HARDWARE.md](docs/H
 - [x] Desk companion display integration (`trackmate_api` ↔ [rasp-display](https://github.com/jkmind-set/rasp-display))
 - [x] Onboard voice, PTE drills, and offline chess ([trackmate-voice](https://github.com/jkmind-set/trackmate-voice))
 - [x] Guarded Rumi embodiment Steps 1–4, server-side patrol policy (`enable_rumi_driving:=false` default), and pose-drift / scan-match guard
-- [ ] **Jetson Orin Nano Super** vision GPU coprocessor bringup *(JetPack 7.2.1 / Samsung 990 PRO 1 TB NVMe, ROS 2 Jazzy native [Humble Docker fallback], Aurora USB 3 → Jetson, Ethernet `Pi 5 ↔ Jetson`, fault-isolated vision-only)*
-- [ ] Single-battery fused multi-rail power distribution (`7.4 V` motors/arm, `5 V` Pi 5, `12 V` Jetson) and `148 × 228 mm` raised (`~30 mm`) deck plate
+- [x] **Jetson Orin Nano Super** vision GPU coprocessor software & camera bringup *(L4T R39.2.2 / Samsung 990 PRO 1 TB NVMe, ROS 2 Jazzy native, dedicated 1 Gbps Ethernet `Pi 5 ↔ Jetson`, Aurora 930 Pro native on Jetson USB 3 + `trackmate-aurora-mode` local Pi 5 fallback)*
+- [ ] Single-battery fused multi-rail power distribution (`7.4 V` motors/arm, `5 V` Pi 5, `12 V` Jetson), `148 × 228 mm` raised (`~30 mm`) deck plate, and onboard GPU perception models
 - [ ] Auto-charging dock (prerequisite before enabling self-initiated patrols)
 - [ ] Future onboard manipulator arm on TrackMate (Aurora eye-in-hand above gripper, separate fused `7.4 V` servo rail, Pi 5 control)
