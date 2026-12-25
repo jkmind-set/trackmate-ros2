@@ -44,7 +44,8 @@ aurora_usb_present() {
 }
 
 local_aurora_running() {
-    docker exec "${CONTAINER}" pgrep -f aurora930_node >/dev/null 2>&1
+    docker exec "${CONTAINER}" ps -eo stat=,comm= 2>/dev/null \
+        | awk '$1 !~ /^Z/ && $2 == "aurora930_node" {found=1} END {exit !found}'
 }
 
 rgb_publisher_count() {
