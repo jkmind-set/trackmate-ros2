@@ -49,12 +49,29 @@ local_aurora_running() {
 }
 
 rgb_publisher_count() {
-    local info count
-    info="$(docker exec -u ubuntu "${CONTAINER}" bash -lc \
-        "source /home/ubuntu/ros2_ws/.robotrc >/dev/null 2>&1 && timeout 6 ros2 topic info --no-daemon ${RGB_TOPIC} 2>/dev/null" \
-        || true)"
-    count="$(printf '%s\n' "${info}" | awk -F': ' '/^Publisher count:/ {print $2; exit}')"
-    echo "${count:-0}"
+    local count
+    count="$(docker exec -u ubuntu "${CONTAINER}" bash -lc \
+        "source /home/ubuntu/ros2_ws/.robotrc >/dev/null 2>&1 && timeout 6 python3 -c '
+import time, rclpy
+from rclpy.node import Node
+rclpy.init()
+n = Node(\"aurora_mode_probe\")
+c = 0
+t0 = time.monotonic()
+while time.monotonic() - t0 < 2.0:
+    c = n.count_publishers(\"${RGB_TOPIC}\")
+    if c > 0:
+        break
+    rclpy.spin_once(n, timeout_sec=0.1)
+print(c)
+n.destroy_node()
+rclpy.shutdown()
+' 2>/dev/null" | tail -n 1 || true)"
+    if [[ "${count}" =~ ^[0-9]+$ ]]; then
+        echo "${count}"
+    else
+        echo "0"
+    fi
 }
 
 ensure_container_running() {
