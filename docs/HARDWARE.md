@@ -105,3 +105,33 @@ TrackMate is powered from **one shared battery pack** distributed into dedicated
 - [ ] Verify fault isolation: kill/unplug Jetson mid-session and confirm Pi 5 Nav2, LiDAR, watchdogs, voice, and E-STOP stay unaffected
 - [ ] Mount **`148 × 228 mm`** plate raised **`~30 mm`** over the **`100 × 200 mm`** deck with fused `7.4 V` / `5 V` / `12 V` power distribution (`12 V` boost converter + `5.5 × 2.5 mm` barrel + per-rail fuses)
 - [ ] Integrate future onboard arm (separate fused `7.4 V` servo rail, Pi 5 control, Aurora eye-in-hand above gripper)
+
+---
+
+## 7. Aurora Demo Mode (Temporary Local Pi 5 USB Fallback)
+
+### Normal vs. Demo Mode
+- **Normal mode (default on boot):** Aurora 930 Pro is plugged into **Jetson USB 3**. `trackmate-jetson-aurora.service` publishes the 6 remapped `/ascamera/camera_publisher/*` topics over direct Ethernet to Pi 5, and Pi 5's `trackmate-house-nav.service` runs with `enable_local_camera:=false` (no local camera driver on Pi 5; `web_video_server :8080` serves Jetson's stream).
+- **Demo mode (temporary, non-persistent):** Use when taking TrackMate off-Ethernet / without Jetson and plugging **Aurora 930 Pro directly into a Pi 5 USB port** so live `:8080` video, `trackmate-app`, and voice vision still work locally.
+
+### Safety & Duplicate-Publisher Guard
+`deploy/pi5/trackmate-aurora-mode.sh` (installed on Pi 5 as `/usr/local/bin/trackmate-aurora-mode`) enforces:
+1. **Default boot unchanged:** Never edits or disables `trackmate-house-nav.service`. Demo mode runs as a **transient** systemd unit (`trackmate-house-nav-demo.service`), so a reboot always returns to normal Jetson mode (`enable_local_camera:=false`).
+2. **Duplicate-publisher guard:** Refuses to start demo mode if `/ascamera/camera_publisher/rgb0/image` already has an active remote publisher (Jetson). Stop `trackmate-jetson-aurora.service` on Jetson or disconnect the Jetson Ethernet cable before entering demo mode.
+3. **USB presence check:** Refuses if Aurora 930 Pro (`3251:1930`) is not detected on Pi 5 USB.
+4. **Driving / safety defaults untouched:** `enable_rumi_driving` remains `false`, rosbridge stays on the 9-topic read-only telemetry allowlist, and patrol/watchdog defaults are unchanged.
+
+### Commands (Run on Pi 5)
+```bash
+# 1. Enter demo mode (after disconnecting Jetson or stopping trackmate-jetson-aurora.service,
+#    and plugging Aurora 930 Pro into Pi 5 USB):
+trackmate-aurora-mode demo
+
+# Check current mode, USB camera, publisher count, and :8080 snapshot status:
+trackmate-aurora-mode status
+
+# 2. Rollback to normal Jetson mode (move Aurora 930 Pro back to Jetson USB 3, reconnect Ethernet):
+trackmate-aurora-mode normal
+```
+
+*(Install or update the script on Pi 5 from this repo: `sudo install -m 755 deploy/pi5/trackmate-aurora-mode.sh /usr/local/bin/trackmate-aurora-mode`.)*

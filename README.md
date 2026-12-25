@@ -172,6 +172,15 @@ ros2 launch slam rtabmap_slam.launch.py
 - **Last-pose persistence:** `trackmate_api` periodically saves converged AMCL poses to `/home/ubuntu/.trackmate_last_pose.yaml`; launching `house_nav.launch.py` with `start_room:=auto` resumes from that saved pose.
 - **Instant LiDAR localization (`POST /api/localize` / `auto_localize:=true`) & pose-drift guard:** Performs coarse-to-fine 2D correlative scan-matching against `maps/house.pgm` using a Gaussian wall distance field and dual-point ray-consistency check (~0.3 s on Pi 5). Full-house overrides are strictly gated (`score >= 0.72` and `margin >= 0.08`, protecting valid poses from weak/ambiguous overrides), with `/initialpose` zero-timestamp publishing and pre-flight verification before patrol legs. Straight-crossing doorway transit waypoints (`doorways:` in `house_rooms.yaml`) align TrackMate perpendicular before crossing low threshold strips.
 
+#### Aurora Demo Mode (Temporary Local Pi 5 USB Fallback)
+Normally Aurora 930 Pro runs on **Jetson USB 3** (`trackmate-jetson-aurora.service`) and Pi 5 boots with `enable_local_camera:=false`. For standalone demos with Aurora plugged directly into Pi 5 USB (after stopping `trackmate-jetson-aurora.service` or disconnecting Ethernet), use `deploy/pi5/trackmate-aurora-mode.sh` (installed on Pi 5 as `/usr/local/bin/trackmate-aurora-mode`):
+```bash
+trackmate-aurora-mode demo     # Transient enable_local_camera:=true (refuses if Jetson is publishing)
+trackmate-aurora-mode status   # Check active mode, USB presence, publisher count, :8080 snapshot
+trackmate-aurora-mode normal   # Restore default trackmate-house-nav.service (enable_local_camera:=false)
+```
+See [docs/HARDWARE.md](docs/HARDWARE.md#7-aurora-demo-mode-temporary-local-pi-5-usb-fallback) for full guardrails and rollback details.
+
 ### Companion Display Integration (`rasp-display`)
 
 TrackMate pairs over home Wi-Fi with **[jkmind-set/rasp-display](https://github.com/jkmind-set/rasp-display)** — a Raspberry Pi 5 + 3.5" 480×320 SPI touchscreen desk companion that runs as a photo frame when TrackMate is powered off and automatically wakes into TrackMate's expressive Robot Face, 3×2 room selector, E-STOP, and live floorplan when TrackMate is online.
