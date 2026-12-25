@@ -155,6 +155,9 @@ cmd_normal() {
     sudo systemctl stop "${DEMO_UNIT}" 2>/dev/null || true
     sudo systemctl reset-failed "${DEMO_UNIT}" 2>/dev/null || true
 
+    # Ensure no orphaned local aurora930_node survives .stop_ros.sh inside MentorPi
+    docker exec "${CONTAINER}" pkill -9 -f aurora930_node >/dev/null 2>&1 || true
+
     echo "Restoring default ${NORMAL_UNIT} (enable_local_camera:=false, Jetson camera)..."
     sudo systemctl restart "${NORMAL_UNIT}"
 
