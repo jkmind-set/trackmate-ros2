@@ -27,13 +27,13 @@
 - [x] **Pi 5 ↔ Jetson Ethernet ROS 2 Link:** Dedicated 1 Gbps point-to-point Ethernet link between Pi 5 (boss, ROS 2 Humble) and Jetson (vision-only, ROS 2 Jazzy native) with bidirectional cross-distro DDS verified.
 - [x] **Aurora 930 Pro USB 3 Migration & Demo Fallback:** Native ROS 2 Jazzy Aurora driver running via `trackmate-jetson-aurora.service` (6 topics remapped to `/ascamera/camera_publisher/*`, cold-boot & Ethernet link-up recovery verified) + guarded Pi 5 local USB demo mode (`trackmate-aurora-mode`).
 - [ ] **Fault-Isolation Drive Gate:** Power off Jetson during live LiDAR-only Nav2 navigation, confirm camera pauses while driving succeeds, then power Jetson back on and verify automatic camera recovery.
-- [ ] **Power & Mechanical Expansion:** Mount `148 × 228 mm` expansion plate raised `~30 mm` above the `100 × 200 mm` chassis deck; wire single-battery fused rails (`7.4 V` motors, separate `7.4 V` arm rail, `5 V` Pi 5, `12 V` boost + `5.5 × 2.5 mm` barrel for Jetson).
+- [ ] **Power & Mechanical Expansion *(planned)*:** Mount stacked `148 × 228 mm` expansion plates (deck → Plate 1 `~60 mm`, Plate 1 → Plate 2 `~50 mm`, eventually 3 stacked plates); wire **planned two-pack power architecture**: 2S2P `7.4 V` `10000 mAh` main pack with `8 A` BMS (motors + Pi 5 + future arm) + separate 4S1P `14.8 V` `5000 mAh` pack feeding Jetson directly (`9–19 V` input, no converter) with a `16.8 V` charger.
 
 ### Phase B — Onboard GPU Vision & Autonomy
 - [ ] **Real-Time GPU Perception (Jetson):** Local object/person detection, scene understanding, and camera-based chess board change detection (confirm-by-voice).
 - [ ] **Auto-Charging Dock:** Reliable self-docking prerequisite before ever enabling `auto_patrol_enabled`.
 
-### Phase C — Onboard Manipulator Arm (Eye-in-Hand)
-- [ ] **Arm Mounted on TrackMate:** Mount arm on the `148 × 228 mm` raised plate with its own **separate fused 7.4 V servo rail** off the main battery.
+### Phase C — Onboard Manipulator Arm (Eye-in-Hand — Planned)
+- [ ] **Arm Mounted on TrackMate:** Mount arm on top of the planned **3-plate stack** with its own **separate fused 7.4 V servo rail** off the planned `10000 mAh` main pack.
 - [ ] **Eye-in-Hand Vision:** Mount **Aurora 930 Pro above the gripper** (USB 3 to Jetson) for elevated room look-around, board vision, and visual servoing.
-- [ ] **Pi 5 Arm Control:** Pi 5 boss owns arm kinematics, joint limits, and E-STOP integration; Jetson provides vision target poses only.
+- [ ] **Split Arm Control & Safety Veto:** **Jetson** acts as vision + arm-motion boss (**MoveIt / vision-guided grasping**), **arm STM32** is muscle only, and **Pi 5** holds overall boss authority + hard safety veto (**no arm motion while driving**).
