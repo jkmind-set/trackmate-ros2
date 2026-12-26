@@ -152,14 +152,9 @@ trackmate-aurora-mode normal
 
 | Service / Port | Bind Address | Authentication & Scope | Exposure Notes |
 | --- | --- | --- | --- |
-| **`web_video_server` (`:8080`)** | `0.0.0.0:8080` *(configurable via `camera_stream_address` in `house_nav.launch.py`)* | **Unauthenticated MJPEG / JPEG snapshots** | Served over home LAN Wi-Fi (`rasp-display`, `trackmate-app`), Tailscale, and direct Pi 5 ↔ Jetson Ethernet. Can be bound to `127.0.0.1` or the Tailscale interface via `camera_stream_address:=...` if LAN access is not needed. |
+| **`web_video_server` (`:8080`)** | `0.0.0.0:8080` *(firewalled via `nftables` `trackmate-camera-firewall.service`)* | **Blocked on LAN Wi-Fi (`wlan0` dropped)**; allowed **only** on `lo` (`trackmate-voice`), `tailscale0` (`trackmate-app` over Tailscale), and `eth0` (Pi 5 ↔ Jetson link). | Persistent ruleset in `deploy/pi5/firewall/trackmate-camera-8080.nft` + `trackmate-camera-firewall.service` (enabled on boot; isolated from Docker chains, `policy accept` so SSH/`:8090`/`:9090` stay untouched). |
 | **`trackmate_api` (`:8090`)** | `0.0.0.0:8090` | **Fail-closed POST auth (`403` if no token configured)**; `master` token (`/home/ubuntu/.trackmate_api_token`) authorizes all POSTs, optional `guest` token (`/home/ubuntu/.trackmate_guest_token`) allows lights-only `/api/show/*` POSTs only (`403` on nav/drive/unplug/localize). `GET /api/health`, `/api/status`, `/api/rooms`, `/api/map.png` remain read-only. | Backward-compatible with existing `rasp-display`, `trackmate-app`, and `trackmate-voice` master token. |
 | **`rosbridge_websocket` (`:9090`)** | `0.0.0.0:9090` | Read-only 9-topic telemetry allowlist by default (`enable_rumi_driving:=false`); all velocity/control/param paths blocked. | Driving topics only exposed during explicit transient live-gate sessions. |
 
-- **Current Pi 5 firewall state:** No host `ufw` firewall is active (only Docker's default `DOCKER` bridge filter chain) because `rasp-display` and `trackmate-app` access `:8080`/`:8090` over the trusted home LAN as well as Tailscale.
-- **Hardening option for untrusted LANs:** Restrict `:8080`, `:8090`, and `:9090` to `lo`, `tailscale0`, and `eth0` (Pi 5 ↔ Jetson link) via `ufw` (keeping SSH key-only and Tailscale camera feed intact):
-  ```bash
-  sudo ufw allow in on tailscale0 to any port 8080,8090,9090 proto tcp
-  sudo ufw allow in on eth0 to any port 8080,8090,9090 proto tcp
-  sudo ufw deny in on wlan0 to any port 8080,8090,9090 proto tcp
-  ```
+- **Current Pi 5 firewall state (live & enabled on boot):** `trackmate-camera-firewall.service` loads `/etc/nftables.d/trackmate-camera-8080.nft` (`table inet trackmate_cam_guard`), dropping unauthenticated LAN Wi-Fi (`wlan0`) traffic to `:8080` while allowing `lo`, `tailscale0`, and `eth0`. `:8090` (fail-closed POST auth) and `:9090` (read-only 9-topic rosbridge) remain reachable for `rasp-display` and Tailscale.
+- **Note for `trackmate-app`:** Use TrackMate's **Tailscale** address in app Settings for live `:8080` camera streaming (LAN `:8080` is intentionally dropped).

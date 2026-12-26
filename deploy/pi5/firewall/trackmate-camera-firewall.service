@@ -1,0 +1,13 @@
+[Unit]
+Description=TrackMate :8080 Camera Firewall Guard (nftables)
+After=network-pre.target
+Before=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nftables.d/trackmate-camera-8080.nft
+ExecStop=/usr/sbin/nft delete table inet trackmate_cam_guard
+
+[Install]
+WantedBy=multi-user.target

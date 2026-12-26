@@ -1,0 +1,18 @@
+# TrackMate :8080 (web_video_server) nftables guard
+# Blocks unauthenticated LAN Wi-Fi access to :8080 while preserving:
+#   - lo         (Pi 5 local voice/status)
+#   - tailscale0 (authenticated Tailscale peers / trackmate-app)
+#   - eth0       (dedicated Pi 5 <-> Jetson 1 Gbps Ethernet link)
+# Policy is accept; SSH (:22), trackmate_api (:8090), rosbridge (:9090), and
+# Docker chains are completely untouched.
+
+table inet trackmate_cam_guard
+delete table inet trackmate_cam_guard
+
+table inet trackmate_cam_guard {
+    chain input {
+        type filter hook input priority 0; policy accept;
+        iifname { "lo", "tailscale0", "eth0" } tcp dport 8080 counter accept
+        tcp dport 8080 counter drop
+    }
+}
