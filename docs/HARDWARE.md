@@ -44,17 +44,18 @@ TrackMate uses a strict **single-boss / isolated-coprocessor** split so heavy GP
 
 ---
 
-## 2. Power Architecture (Live vs. Planned Two-Pack)
+## 2. Power Architecture (Live vs. Ordered Two-Pack & UPS — Not Installed Yet)
 
-- **Current live pack:** Single `7.4 V` 2S `5000 mAh` LiPo pack (`6.90 V` cutoff – `8.40 V` full charge) powering the chassis and Raspberry Pi 5 (Jetson is bench-powered separately).
-- **Planned two-pack architecture *(planned, not live)*:** Splits drive/compute/arm from Jetson into two independent packs with no Jetson boost converter:
+- **Current live pack:** Single `7.4 V` 2S `5000 mAh` LiPo pack (`6.90 V` cutoff – `8.40 V` full charge) powering the chassis and Raspberry Pi 5 (Jetson is bench-powered separately). Pi 5 enforces a tightened **`8200 mV` float-rail charging guard** (`src/slam/slam/charging_detector.py` + `POST /api/unplug` 10-minute float-rail override) so topped-off packs on the cord never allow unintended driving or dance motion.
+- **Ordered power hardware *(ordered, not installed yet)*:**
 
-| Pack / Rail | Voltage & Spec | Powered Loads | Notes |
+| Pack / Module | Voltage & Spec | Powered Loads | Status & Notes |
 | --- | --- | --- | --- |
-| **Main Pack *(planned)*** | **2S2P `7.4 V` `10000 mAh`** with **8 A BMS** | Drive motors, Raspberry Pi 5 (`5 V` regulated), and future arm servos (separate fused `7.4 V` rail) | Doubles runtime over the live 5 Ah pack; separate fused rails isolate servo inrush from Pi 5 |
-| **Jetson Pack *(planned)*** | **4S1P `14.8 V` `5000 mAh`** + **`16.8 V` charger** | Jetson Orin Nano Super DC input **directly (`9–19 V` input, no converter)** | Eliminates DC-DC boost converter losses and electrically isolates Jetson power from Pi 5 / drive rails |
+| **Main Pack *(ordered, not installed)*** | **2S2P `7.4 V` `10000 mAh`** with **8 A BMS** | Drive motors, Raspberry Pi 5 (`5 V` regulated), and future arm servos (separate fused `7.4 V` rail) | Doubles runtime over the live 5 Ah pack; separate fused rails isolate servo inrush from Pi 5 |
+| **Jetson Pack *(ordered, not installed)*** | **4S1P `14.8 V` `5000 mAh`** + **`16.8 V` charger** | Jetson Orin Nano Super DC input **directly (`9–19 V` input, no converter)** | Eliminates DC-DC boost converter losses and electrically isolates Jetson power from Pi 5 / drive rails |
+| **Jetson UPS *(ordered, not installed)*** | **Waveshare UPS Module C for Jetson Orin** (`3×21700` cells + I2C fuel gauge) | Jetson Orin Nano Super UPS / clean low-battery shutdown | Draft fail-safe I2C monitor + systemd unit staged in `deploy/jetson/ups-module-c/` (not deployed/enabled until hardware arrival & bench verification) |
 
-*(Do not alter existing Pi-side battery safety guards: start patrol `>= 40%`, abort-to-study `<= 20%`, Pi-side low-battery auto-shutdown `<= 15%` sustained 60 s.)*
+*(Do not alter existing Pi-side battery safety guards: `8200 mV` float-rail lock, start patrol `>= 40%`, abort-to-study `<= 20%`, Pi-side low-battery auto-shutdown `<= 15%` sustained 60 s.)*
 
 ---
 
@@ -105,7 +106,7 @@ TrackMate uses a strict **single-boss / isolated-coprocessor** split so heavy GP
 - [x] Migrate **Aurora 930 Pro** onto **Jetson USB 3** natively on ROS 2 Jazzy (`trackmate-jetson-aurora.service` + NetworkManager link-up dispatcher, streaming `/ascamera/camera_publisher/*` to Pi 5 `:8080`, reboot-survival verified) and add guarded local Pi 5 fallback (`trackmate-aurora-mode`)
 - [x] Verify stationary fault isolation: Jetson powered off leaves Pi 5 Nav2, LiDAR, watchdogs, 9-topic read-only rosbridge, and voice unaffected
 - [ ] Run full live Jetson-off Nav2 drive + Jetson-back-on camera recovery gate
-- [ ] Mount **planned stacked `148 × 228 mm` plates** (deck → Plate 1 `~60 mm`, Plate 1 → Plate 2 `~50 mm`, eventually 3 plates) and wire the **planned two-pack power architecture** (2S2P `7.4 V` `10000 mAh` 8 A BMS main pack for motors/Pi/arm + separate 4S1P `14.8 V` `5000 mAh` direct Jetson pack with `16.8 V` charger)
+- [ ] Mount **planned stacked `148 × 228 mm` plates** (deck → Plate 1 `~60 mm`, Plate 1 → Plate 2 `~50 mm`, eventually 3 plates) and install the **ordered power hardware *(not installed yet)***: 2S2P `7.4 V` `10000 mAh` 8 A BMS main pack, 4S1P `14.8 V` `5000 mAh` direct Jetson pack + `16.8 V` charger, and Waveshare UPS Module C (`3×21700`, I2C monitor in `deploy/jetson/ups-module-c/`)
 - [ ] Integrate future onboard arm on top of the 3-plate stack (Aurora eye-in-hand above gripper; Jetson MoveIt/vision-guided arm motion, arm STM32 muscle only, Pi 5 safety veto — no arm motion while driving)
 
 ---

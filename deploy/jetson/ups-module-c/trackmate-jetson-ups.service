@@ -1,0 +1,21 @@
+# DRAFT systemd unit — DO NOT ENABLE until Waveshare UPS Module C is physically
+# installed, I2C bus/address/shunt polarity are bench-verified, and --dry-run
+# testing passes (see deploy/jetson/ups-module-c/README.md).
+[Unit]
+Description=TrackMate Jetson Waveshare UPS Module C I2C Monitor (Draft)
+After=multi-user.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=-/etc/trackmate/jetson-ups.env
+# Start with --dry-run on first hardware install; remove --dry-run only after
+# confirming voltage, current sign, and low-battery threshold accuracy.
+ExecStart=/usr/bin/python3 /usr/local/bin/jetson_ups_monitor.py --dry-run
+Restart=on-failure
+RestartSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -36,7 +36,7 @@ Voice/Text → LLM planner → Task manager → Nav2 / Vision / Motion → Mento
 | Depth camera | Aurora 930 Pro RGB/IR/depth camera (`DEPTH_CAMERA_TYPE=aurora`; live on **Jetson USB 3** remapped to `/ascamera/camera_publisher/*`, with temporary Pi 5 USB fallback via `trackmate-aurora-mode demo`; future **eye-in-hand mount above gripper**) |
 | LiDAR | SCLiDAR (`M1CT_D2` / `LIDAR_TYPE=sclidar`, `/dev/ldlidar`) 360° LiDAR (~10 Hz on `/scan_raw`) for 2D SLAM and Nav2 obstacle clearance |
 | Voice / Audio | WonderEcho Pro USB voice & audio module (`/dev/wonderecho` + ALSA `card 2`), driven by host-side [trackmate-voice](https://github.com/jkmind-set/trackmate-voice) on Pi 5 |
-| Battery & power | **Live:** single 7.4 V 2S 5000 mAh LiPo pack (`6.90 V` – `8.40 V`) for chassis/Pi 5. **Planned two-pack architecture *(planned, not live)*:** **2S2P 7.4 V 10000 mAh** main pack with **8 A BMS** (motors + Pi 5 + future arm) plus a separate **4S1P 14.8 V 5000 mAh** pack feeding Jetson directly (`9–19 V` input, no converter) with a **16.8 V charger**. |
+| Battery & power | **Live:** single 7.4 V 2S 5000 mAh LiPo pack (`6.90 V` – `8.40 V`) for chassis/Pi 5 (with tightened `8200 mV` float-rail charging guard + `POST /api/unplug` override). **Ordered *(not installed yet)*:** **2S2P 7.4 V 10000 mAh** main pack with **8 A BMS** (motors + Pi 5 + future arm), separate **4S1P 14.8 V 5000 mAh** Jetson pack + **16.8 V charger** (direct `9–19 V` input, no converter), and **Waveshare UPS Module C for Jetson Orin** (`3×21700` cells, I2C fuel gauge; draft monitor in `deploy/jetson/ups-module-c/`). |
 | Future arm *(planned)* | Mounted on top of the **planned 3-plate stack**, **Aurora eye-in-hand above gripper**; **Jetson** owns MoveIt / vision-guided arm motion, **arm STM32** is muscle only, and **Pi 5** holds overall safety veto (no arm motion while driving) |
 | Storage | Pi 5: Lexar NM610 PRO 500 GB NVMe SSD (PCIe boot, microSD removed); Jetson: Samsung 990 PRO 1 TB NVMe SSD (live `/` root) |
 | Networking | 5 GHz Wi-Fi (`SG`), Tailscale, and dedicated **1 Gbps Pi 5 ↔ Jetson Ethernet** link |
@@ -205,6 +205,7 @@ TrackMate (ROS 2 Humble)                              rasp-display (Desk Pi 5 ·
 | `GET /api/map.png` | Dark-themed PNG rendered directly from `src/slam/maps/house.pgm` (pure Python stdlib) |
 | `POST /api/go/<room>` | Async Nav2 `NavigateToPose` dispatch with goal-sequence race protection |
 | `POST /api/stop` | Emergency stop: cancels Nav2 goal, stops explorer, and sends a sustained 0.6 s zero-`Twist` burst |
+| `POST /api/unplug` | Clears `float_rail` (`>= 8200 mV`) charging lock for 10 min on a freshly unplugged full pack (never overrides active charging) |
 | `POST /api/localize` | Runs gated LiDAR scan-matching (with AMCL global localization fallback) |
 | `POST /api/explore/{start\|stop}` | Triggers `/frontier_explorer/{start\|stop}` |
 
@@ -233,6 +234,7 @@ Full details in [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/HARDWARE.md](docs/H
 - [x] Onboard voice, PTE drills, and offline chess ([trackmate-voice](https://github.com/jkmind-set/trackmate-voice))
 - [x] Guarded Rumi embodiment Steps 1–4, server-side patrol policy (`enable_rumi_driving:=false` default), and pose-drift / scan-match guard
 - [x] **Jetson Orin Nano Super** vision GPU coprocessor software & camera bringup *(L4T R39.2.2 / Samsung 990 PRO 1 TB NVMe, ROS 2 Jazzy native, dedicated 1 Gbps Ethernet `Pi 5 ↔ Jetson`, Aurora 930 Pro native on Jetson USB 3 + `trackmate-aurora-mode` local Pi 5 fallback)*
-- [ ] Planned two-pack power architecture (2S2P `7.4 V` `10000 mAh` 8 A BMS main pack for motors/Pi/arm + separate 4S1P `14.8 V` `5000 mAh` direct Jetson pack with `16.8 V` charger), planned stacked expansion plates (deck → plate 1 `~60 mm`, plate 1 → plate 2 `~50 mm`, eventually 3 plates), and onboard GPU perception models
+- [x] **Tightened `8200 mV` float-rail charging guard & `trackmate-show` CLI** *(server-side `charging_detector.py` + `POST /api/unplug`, reusable `deploy/pi5/trackmate-show/` lights/buzzer/LiDAR games with lights-only default and auto-off)*
+- [ ] Install ordered power hardware (2S2P `7.4 V` `10000 mAh` 8 A BMS main pack, 4S1P `14.8 V` `5000 mAh` Jetson pack + `16.8 V` charger, Waveshare UPS Module C `3×21700` I2C monitor — *ordered, not installed yet*), stacked expansion plates (deck → plate 1 `~60 mm`, plate 1 → plate 2 `~50 mm`, eventually 3 plates), and onboard GPU perception models
 - [ ] Auto-charging dock (prerequisite before enabling self-initiated patrols)
 - [ ] Future onboard manipulator arm on top of the 3-plate stack (Aurora eye-in-hand above gripper; Jetson MoveIt/vision-guided arm motion, arm STM32 muscle only, Pi 5 safety veto — no arm motion while driving)

@@ -10,7 +10,7 @@
 - [x] **2D SLAM & Named-Room Nav2 (`house_nav.launch.py`):** Frozen whole-house map (`house.pgm`), 6 named rooms (`house_rooms.yaml`), tank-tuned DWB controller, instant LiDAR scan-match localization with charger-room prior, last-pose persistence.
 - [x] **Companion Interfaces:** Desk touchscreen **[rasp-display](https://github.com/jkmind-set/rasp-display)** (`trackmate_api :8090` with system metrics) and **[trackmate-app](https://github.com/jkmind-set/trackmate-app)** mobile PWA.
 - [x] **Onboard Voice, PTE & Chess ([trackmate-voice](https://github.com/jkmind-set/trackmate-voice)):** Host-side Pi 5 service with offline Silero VAD + Moonshine ASR wake (`$0` idle), Gemini 4 Live, PTE speaking drills, offline `python-chess` Arbitrator, and local Stockfish Opponent.
-- [x] **Safety Layers:** `cmd_vel_watchdog` (Layer 2 zero-on-drop), Pi-side low-battery auto-shutdown watchdog (`<= 15%` for 60 s + spoken 20%/17% warnings), fail-closed charging guard.
+- [x] **Safety Layers:** `cmd_vel_watchdog` (Layer 2 zero-on-drop), Pi-side low-battery auto-shutdown watchdog (`<= 15%` for 60 s + spoken 20%/17% warnings), tightened **`8200 mV` float-rail charging guard** (`charging_detector.py` + `POST /api/unplug` override), and reusable **`trackmate-show`** lights/buzzer/LiDAR CLI (`deploy/pi5/trackmate-show/`, lights-only default + auto-off).
 - [x] **Rumi Embodiment Steps 1–4:**
   - Step 1: Guarded `/rumi/cmd_vel` proxy (`rumi_cmd_vel_guard`) + scoped `/rumi/go_room` / `/rumi/stop` / `/rumi/nav_status` (live-gated).
   - Step 2: Sequential `/rumi/patrol`, dwell, retry-once-then-skip, battery guards (live-gated).
@@ -27,7 +27,7 @@
 - [x] **Pi 5 ↔ Jetson Ethernet ROS 2 Link:** Dedicated 1 Gbps point-to-point Ethernet link between Pi 5 (boss, ROS 2 Humble) and Jetson (vision-only, ROS 2 Jazzy native) with bidirectional cross-distro DDS verified.
 - [x] **Aurora 930 Pro USB 3 Migration & Demo Fallback:** Native ROS 2 Jazzy Aurora driver running via `trackmate-jetson-aurora.service` (6 topics remapped to `/ascamera/camera_publisher/*`, cold-boot & Ethernet link-up recovery verified) + guarded Pi 5 local USB demo mode (`trackmate-aurora-mode`).
 - [ ] **Fault-Isolation Drive Gate:** Power off Jetson during live LiDAR-only Nav2 navigation, confirm camera pauses while driving succeeds, then power Jetson back on and verify automatic camera recovery.
-- [ ] **Power & Mechanical Expansion *(planned)*:** Mount stacked `148 × 228 mm` expansion plates (deck → Plate 1 `~60 mm`, Plate 1 → Plate 2 `~50 mm`, eventually 3 stacked plates); wire **planned two-pack power architecture**: 2S2P `7.4 V` `10000 mAh` main pack with `8 A` BMS (motors + Pi 5 + future arm) + separate 4S1P `14.8 V` `5000 mAh` pack feeding Jetson directly (`9–19 V` input, no converter) with a `16.8 V` charger.
+- [ ] **Power & Mechanical Expansion *(ordered, not installed yet)*:** Mount stacked `148 × 228 mm` expansion plates (deck → Plate 1 `~60 mm`, Plate 1 → Plate 2 `~50 mm`, eventually 3 stacked plates); install ordered 2S2P `7.4 V` `10000 mAh` main pack (`8 A` BMS), 4S1P `14.8 V` `5000 mAh` direct Jetson pack + `16.8 V` charger, and **Waveshare UPS Module C** (`3×21700`, draft I2C monitor in `deploy/jetson/ups-module-c/`).
 
 ### Phase B — Onboard GPU Vision & Autonomy
 - [ ] **Real-Time GPU Perception (Jetson):** Local object/person detection, scene understanding, and camera-based chess board change detection (confirm-by-voice).
