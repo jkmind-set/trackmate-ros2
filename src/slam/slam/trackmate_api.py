@@ -56,6 +56,11 @@ except ImportError:  # pragma: no cover
 
 
 try:
+    from slam.charging_detector import (
+        CHARGING_FLOAT_RAIL_MV,
+        CHARGING_UNPLUG_OVERRIDE_SEC,
+        ChargingDetector,
+    )
     from slam.system_metrics import read_system_metrics
     from slam.scan_match_guard import (
         DEFAULT_FULL_HOUSE_MIN_MARGIN,
@@ -67,6 +72,11 @@ try:
         evaluate_auto_localize_override,
     )
 except ImportError:  # pragma: no cover
+    from charging_detector import (  # type: ignore
+        CHARGING_FLOAT_RAIL_MV,
+        CHARGING_UNPLUG_OVERRIDE_SEC,
+        ChargingDetector,
+    )
     from system_metrics import read_system_metrics  # type: ignore
     from scan_match_guard import (  # type: ignore
         DEFAULT_FULL_HOUSE_MIN_MARGIN,
@@ -297,10 +307,9 @@ class TrackMateApiNode(Node):
         self.battery_mv: int | None = None
         self.battery_pct: int | None = None
         self.battery_updated_at: float = 0.0
+        self._charger = ChargingDetector()
         self.charging: bool = False
-        self._batt_history: collections.deque[tuple[float, int]] = collections.deque(maxlen=150)
-        self._charging_peak_mv: float = 0.0
-        self._last_moving_at: float = 0.0
+        self.charging_source: str | None = None
 
         self.pose_x: float = 0.0
         self.pose_y: float = 0.0
@@ -437,64 +446,20 @@ class TrackMateApiNode(Node):
             self._update_charging_state_locked(now, mv)
 
     def _update_charging_state_locked(self, now: float, mv: int) -> None:
-        """Detect charger connection from voltage jump, sustained CC rise, or CV rail."""
+        """Detect charger connection from voltage jump, sustained CC rise, or >=8200 mV float rail."""
         vel_fresh = (now - self.cmd_updated_at) < 1.5
         cmd_moving = vel_fresh and (abs(self.linear_x) > 0.015 or abs(self.angular_z) > 0.06)
         moving = self.localizing or self.nav_state in ('navigating', 'recovering') or self.exploring or cmd_moving
-        if moving:
-            self._last_moving_at = now
-            self.charging = False
-            self._charging_peak_mv = 0.0
-            self._batt_history.clear()
-            return
-
-        # Ignore the first 15s after motors stop so immediate load-release bounce
-        # doesn't trip fast_jump; slow chemical rebound is gated to 90s below.
-        if self._last_moving_at > 0.0 and (now - self._last_moving_at) < 15.0:
-            self._batt_history.clear()
-            return
-
-        # Record at ~1 Hz and retain last 120s
-        if not self._batt_history or (now - self._batt_history[-1][0]) >= 0.9:
-            self._batt_history.append((now, mv))
-        while self._batt_history and (now - self._batt_history[0][0]) > 120.0:
-            self._batt_history.popleft()
-
-        recent = [v for t, v in self._batt_history if (now - t) <= 8.0]
-        if len(recent) < 3:
-            return
-        recent_avg = sum(recent) / len(recent)
-        span = self._batt_history[-1][0] - self._batt_history[0][0]
-
-        # 1. Fast plug-in jump: >= +120 mV compared to 15-35s ago
-        mid_old = [v for t, v in self._batt_history if 15.0 <= (now - t) <= 35.0]
-        fast_jump = bool(mid_old) and (recent_avg - (sum(mid_old) / len(mid_old))) >= 120.0
-
-        # 2. Sustained CC climb: >= +40 mV over >= 60s, ONLY after 90s post-drive rebound settles
-        rebound_settled = (self._last_moving_at == 0.0) or ((now - self._last_moving_at) >= 90.0)
-        oldest_window = [v for t, v in self._batt_history if (t - self._batt_history[0][0]) <= 10.0]
-        oldest_avg = (sum(oldest_window) / len(oldest_window)) if oldest_window else recent_avg
-        cc_climb = rebound_settled and span >= 60.0 and (recent_avg - oldest_avg) >= 40.0
-
-        # 3. CV / top-off rail: sustained >= 8340 mV under active Pi 5 + LiDAR load
-        cv_rail = len(recent) >= 5 and recent_avg >= 8340.0
-
-        if not self.charging:
-            if fast_jump or cc_climb or cv_rail:
-                self.charging = True
-                self._charging_peak_mv = recent_avg
-                self._pending_charger_localize = True
-                self.get_logger().info(f'Charger detected (recent={recent_avg:.0f} mV, span={span:.0f}s)')
-        else:
-            self._charging_peak_mv = max(self._charging_peak_mv, recent_avg)
-            unplug_drop = recent_avg <= (self._charging_peak_mv - 70.0)
-            discharging = span >= 50.0 and recent_avg < 8320.0 and (recent_avg - oldest_avg) <= -15.0
-            # Below CV rail, a real plugged-in charger climbs steadily; flat/falling for 90s means unplugged
-            stalled_below_cv = span >= 90.0 and recent_avg < 8300.0 and (recent_avg - oldest_avg) <= 5.0
-            if unplug_drop or discharging or stalled_below_cv:
-                self.charging = False
-                self._charging_peak_mv = 0.0
-                self.get_logger().info(f'Charger disconnected (recent={recent_avg:.0f} mV)')
+        event, recent_avg, span = self._charger.update(now, mv, moving=moving)
+        self.charging = self._charger.charging
+        self.charging_source = self._charger.charging_source
+        if event == 'detected':
+            self._pending_charger_localize = True
+            self.get_logger().info(
+                f'Charger detected ({self.charging_source}, recent={recent_avg:.0f} mV, span={span:.0f}s)'
+            )
+        elif event == 'disconnected':
+            self.get_logger().info(f'Charger disconnected (recent={recent_avg:.0f} mV)')
 
     def _amcl_pose_cb(self, msg: PoseWithCovarianceStamped) -> None:
         p = msg.pose.pose.position
@@ -559,7 +524,7 @@ class TrackMateApiNode(Node):
                 has_scan = self._latest_scan is not None
                 batt_ready = (
                     self.charging
-                    or len(self._batt_history) >= 5
+                    or len(self._charger.history) >= 5
                     or (now - self._started_at) >= self.auto_localize_batt_wait_sec
                 )
             if has_scan and self._map_field is not None and batt_ready:
@@ -674,7 +639,10 @@ class TrackMateApiNode(Node):
             batt_stale = self.battery_mv is not None and not batt_fresh
             if not batt_fresh:
                 self.charging = False
+                self.charging_source = None
             charging_now = bool(self.charging and batt_fresh)
+            charging_source_now = self.charging_source if charging_now else None
+            unplug_override_now = self._charger.unplug_override_active(now)
 
             # Decay cmd_vel if stale (> 1.5s since last command)
             vel_fresh = (now - self.cmd_updated_at) < 1.5
@@ -756,6 +724,8 @@ class TrackMateApiNode(Node):
                 'battery_pct': batt_pct,
                 'battery_stale': batt_stale,
                 'charging': charging_now,
+                'charging_source': charging_source_now,
+                'unplug_override_active': unplug_override_now,
                 'low_battery': low_battery,
                 'room': room_id,
                 'room_label': room_label,
@@ -788,11 +758,84 @@ class TrackMateApiNode(Node):
 
     # ---------- Control Actions ----------
 
-    def go_to_room(self, room_raw: str) -> tuple[int, dict[str, Any]]:
+    def confirm_unplugged(self, duration_sec: float = CHARGING_UNPLUG_OVERRIDE_SEC) -> tuple[int, dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            ok, reason = self._charger.confirm_unplugged(now, duration_sec=duration_sec)
+            self.charging = self._charger.charging
+            self.charging_source = self._charger.charging_source
+            batt_mv = self.battery_mv
+        if not ok:
+            return 409, {
+                'ok': False,
+                'blocked_reason': reason,
+                'error': 'Active charging detected (voltage jump/climb). Unplug the charger before confirming.',
+            }
+        self.get_logger().info(
+            f'HTTP API: Unplug confirmed (float-rail override active for {int(duration_sec)}s, battery={batt_mv} mV)'
+        )
+        return 200, {
+            'ok': True,
+            'unplug_override_active': True,
+            'unplug_override_sec': int(duration_sec),
+            'message': 'Confirmed unplugged — float-rail charger lock cleared temporarily.',
+        }
+
+    def _check_drive_charger_guard(self, *, unplugged_confirmed: bool = False) -> tuple[int, dict[str, Any]] | None:
+        """Server-side fail-closed charger guard for room navigation and exploration."""
+        now = time.monotonic()
+        with self._lock:
+            batt_fresh = (
+                self.battery_mv is not None
+                and self.battery_updated_at > 0.0
+                and (now - self.battery_updated_at) <= self.battery_stale_sec
+            )
+            batt_mv = self.battery_mv if batt_fresh else None
+            if not batt_fresh:
+                return 409, {
+                    'ok': False,
+                    'blocked_reason': 'charging_unknown',
+                    'error': 'Cannot verify charger state (battery telemetry stale/unavailable). Refusing to drive.',
+                }
+
+            if self.charging and unplugged_confirmed and self.charging_source == 'float_rail':
+                ok, _ = self._charger.confirm_unplugged(now)
+                if ok:
+                    self.charging = False
+                    self.charging_source = None
+                    self.get_logger().info(
+                        f'HTTP API: Cleared float_rail lock via explicit unplug confirmation (battery={batt_mv} mV)'
+                    )
+
+            if self.charging:
+                src = self.charging_source
+                can_confirm = src == 'float_rail'
+                if can_confirm and batt_mv is not None:
+                    msg = (
+                        f'Battery is at {batt_mv / 1000.0:.2f}V (>= {CHARGING_FLOAT_RAIL_MV / 1000.0:.2f}V float rail) — '
+                        'TrackMate may be plugged into the charger. Unplug first, or confirm unplugged (POST /api/unplug).'
+                    )
+                else:
+                    msg = 'TrackMate is currently plugged into the charger. Please unplug the charging cable before driving.'
+                return 409, {
+                    'ok': False,
+                    'blocked_reason': 'charging',
+                    'charging_source': src,
+                    'battery_mv': batt_mv,
+                    'can_confirm_unplugged': can_confirm,
+                    'error': msg,
+                }
+        return None
+
+    def go_to_room(self, room_raw: str, *, unplugged_confirmed: bool = False) -> tuple[int, dict[str, Any]]:
         key = room_raw.strip().lower()
         key = self.aliases.get(key, key)
         if key not in self.rooms:
             return 404, {'ok': False, 'error': f"Unknown room '{room_raw}'", 'rooms': sorted(self.rooms.keys())}
+
+        blocked = self._check_drive_charger_guard(unplugged_confirmed=unplugged_confirmed)
+        if blocked is not None:
+            return blocked
 
         if not self.nav_client.server_is_ready():
             if not self.nav_client.wait_for_server(timeout_sec=1.5):
@@ -1319,7 +1362,11 @@ class TrackMateApiNode(Node):
         )
         return 200, {'ok': True, 'room': key, 'message': f'Location locked in {label}'}
 
-    def set_explore(self, start: bool) -> tuple[int, dict[str, Any]]:
+    def set_explore(self, start: bool, *, unplugged_confirmed: bool = False) -> tuple[int, dict[str, Any]]:
+        if start:
+            blocked = self._check_drive_charger_guard(unplugged_confirmed=unplugged_confirmed)
+            if blocked is not None:
+                return blocked
         client = self.explore_start_client if start else self.explore_stop_client
         if not client.wait_for_service(timeout_sec=1.0):
             return 503, {'ok': False, 'error': 'frontier_explorer service not available'}
@@ -1394,11 +1441,14 @@ class TrackMateApiNode(Node):
                     self._send_json(404, {'ok': False, 'error': f'Not found: {path}'})
 
             def do_POST(self) -> None:
-                path = urllib.parse.urlparse(self.path).path.rstrip('/')
+                parsed_url = urllib.parse.urlparse(self.path)
+                path = parsed_url.path.rstrip('/')
+                query = urllib.parse.parse_qs(parsed_url.query)
                 if not self._is_authorized():
                     self._send_json(401, {'ok': False, 'error': 'Unauthorized'})
                     return
                 # Safely parse & drain request body
+                body_data: dict[str, Any] = {}
                 raw_len = self.headers.get('Content-Length')
                 if raw_len is not None and raw_len.strip() != '':
                     try:
@@ -1410,11 +1460,23 @@ class TrackMateApiNode(Node):
                         self._send_json(400, {'ok': False, 'error': 'Content-Length out of bounds'})
                         return
                     if length > 0:
-                        self.rfile.read(length)
+                        raw_body = self.rfile.read(length)
+                        try:
+                            parsed_body = json.loads(raw_body.decode('utf-8', 'ignore'))
+                            if isinstance(parsed_body, dict):
+                                body_data = parsed_body
+                        except Exception:
+                            pass
+
+                q_unplugged = (query.get('unplugged') or [''])[0].strip().lower() in ('1', 'true', 'yes')
+                unplugged_confirmed = bool(q_unplugged or body_data.get('unplugged') is True)
 
                 if path.startswith('/api/go/'):
                     room = urllib.parse.unquote(path[len('/api/go/'):])
-                    code, payload = node.go_to_room(room)
+                    code, payload = node.go_to_room(room, unplugged_confirmed=unplugged_confirmed)
+                    self._send_json(code, payload)
+                elif path == '/api/unplug':
+                    code, payload = node.confirm_unplugged()
                     self._send_json(code, payload)
                 elif path == '/api/stop':
                     code, payload = node.emergency_stop()
@@ -1427,7 +1489,7 @@ class TrackMateApiNode(Node):
                     code, payload = node.set_pose_room(room)
                     self._send_json(code, payload)
                 elif path == '/api/explore/start':
-                    code, payload = node.set_explore(True)
+                    code, payload = node.set_explore(True, unplugged_confirmed=unplugged_confirmed)
                     self._send_json(code, payload)
                 elif path == '/api/explore/stop':
                     code, payload = node.set_explore(False)

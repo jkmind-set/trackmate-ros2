@@ -29,7 +29,8 @@ Step 4 Patrol Policy:
 
 Guardrails:
   - Fail-closed charging guard (shared by single goals, patrols, and look-around):
-    refuses motion when charging, unknown, stale, or >= 8340 mV CV charging rail.
+    refuses motion when charging, unknown, stale, or >= 8200 mV float/CV charging rail
+    (unless explicit unplug override is active in trackmate_api).
   - Skip-and-continue: failed/aborted, timed-out, or no-progress room waits 30 s,
     retries once, then skips the room and continues the patrol.
   - Never touches, reads, or exposes TrackMate's HTTP master token.
@@ -96,7 +97,7 @@ VALID_PATROL_SOURCES = ('manual', 'self_initiated')
 PATROL_ALL_ORDER = ('kitchen', 'hall', 'portico', 'bedroom', 'hallway', 'study')
 RETURN_ROOM_NAME = 'study'
 
-CHARGING_CV_RAIL_MV = 8340
+CHARGING_CV_RAIL_MV = 8200
 DEFAULT_BATTERY_STALE_SEC = 15.0
 DEFAULT_STATUS_STALE_SEC = 15.0
 DEFAULT_API_STATUS_URL = 'http://127.0.0.1:8090/api/status'
@@ -352,6 +353,7 @@ class SafetySnapshot:
     pose_x: float | None = None
     pose_y: float | None = None
     pose_yaw: float | None = None
+    unplug_override_active: bool = False
 
 
 @dataclass(frozen=True)
@@ -555,7 +557,7 @@ def check_charging_safety(
         return False, 'battery_unknown'
     if safety.battery_age_sec is not None and safety.battery_age_sec > battery_stale_sec:
         return False, 'battery_stale'
-    if safety.battery_mv >= cv_rail_mv:
+    if safety.battery_mv >= cv_rail_mv and not safety.unplug_override_active:
         return False, 'charging_cv_rail'
     return True, 'ok'
 
@@ -2249,6 +2251,7 @@ def main(args=None) -> None:
             # Cached read-only /api/status snapshot from localhost trackmate_api
             self._api_online: bool = False
             self._api_charging: bool | None = None
+            self._api_unplug_override: bool = False
             self._api_batt_mv: int | None = None
             self._api_batt_pct: int | None = None
             self._api_batt_stale: bool = True
@@ -2404,6 +2407,7 @@ def main(args=None) -> None:
                     self._api_online = bool(data.get('online') is True)
                     ch = data.get('charging')
                     self._api_charging = ch if isinstance(ch, bool) else None
+                    self._api_unplug_override = bool(data.get('unplug_override_active', False))
                     mv = data.get('battery_mv')
                     self._api_batt_mv = int(mv) if isinstance(mv, (int, float)) else None
                     pct = data.get('battery_pct')
@@ -2473,6 +2477,7 @@ def main(args=None) -> None:
                     pose_x=px,
                     pose_y=py,
                     pose_yaw=pyaw,
+                    unplug_override_active=self._api_unplug_override,
                 )
 
         def _publish_status(self) -> None:
