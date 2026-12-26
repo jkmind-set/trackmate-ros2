@@ -66,8 +66,7 @@ This repository is the `/home/ubuntu/ros2_ws` workspace containing **17 ROS 2 pa
 | `app` | `src/app` | High-level application service nodes: LiDAR obstacle avoidance/following/guard, line following, object tracking, hand gesture, and AR |
 | `example` | `src/example` | Standalone vision & autonomy demos (OpenCV, MediaPipe, QRcode, YOLOv5 demos, self-driving, color/body tracking) |
 | `yolov5_ros2` | `src/yolov5_ros2` | ROS 2 YOLOv5 detector node and pretrained weights (`yolov5s.pt`, traffic signs, garbage classification) |
-| `large_models` | `src/large_models` | LLM/VLLM agent nodes (movement control, visual patrol, color/object tracking, camera Q&A, navigation, ASR/TTS) |
-| `large_models_msgs` | `src/large_models_msgs` | Custom ROS 2 messages and services for LLM/VLLM agent pipelines |
+| `large_models_msgs` | `src/large_models_msgs` | ROS 2 message/service definitions shared with legacy `app` nodes *(legacy `large_models` package removed — replaced by host-side [trackmate-voice](https://github.com/jkmind-set/trackmate-voice) with Gemini 4 Live)* |
 | `interfaces` | `src/interfaces` | Core workspace custom messages and services (`Pose2D`, `ObjectsInfo`, `SetInt64`, `SetColorRGBA`, etc.) |
 | `calibration` | `src/calibration` | Linear and angular odometry/IMU calibration nodes and configs |
 | `multi` | `src/multi` | Multi-robot formation and synchronized TF/costmap launch configurations |
@@ -211,16 +210,8 @@ TrackMate (ROS 2 Humble)                              rasp-display (Desk Pi 5 ·
 
 **Securing `POST` endpoints:** Create a `chmod 600` token file at `/home/ubuntu/.trackmate_api_token` inside the `MentorPi` container (or pass `TRACKMATE_API_TOKEN` / `api_token:=...`), and set the matching `trackmate.api_token` in `rasp-display`'s `config.json`. All `POST` requests then require `Authorization: Bearer <token>` (or `X-TrackMate-Token`). Keep token files out of Git.
 
-### LLM / VLLM Demos (`large_models`)
-Configure your API keys in `src/large_models/large_models/config.py`, then run:
-```bash
-ros2 launch large_models llm_control_move.launch.py
-ros2 launch large_models llm_color_track.launch.py
-ros2 launch large_models llm_visual_patrol.launch.py
-ros2 launch large_models vllm_with_camera.launch.py
-ros2 launch large_models vllm_track.launch.py
-ros2 launch large_models vllm_navigation.launch.py map:=map_01
-```
+### Voice & LLM Interaction (`trackmate-voice`)
+The legacy Hiwonder `large_models` ROS package (which used unsafe `eval()` on LLM output) has been removed and replaced by the host-side **[trackmate-voice](https://github.com/jkmind-set/trackmate-voice)** service on Pi 5 (offline Silero VAD + Moonshine ASR wake + Gemini 4 Live tool calling).
 
 ## Roadmap
 
