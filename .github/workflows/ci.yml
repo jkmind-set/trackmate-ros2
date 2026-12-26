@@ -1,0 +1,49 @@
+name: Python Unit Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'requirements-ci.txt'
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-ci.txt
+
+      - name: Run slam unit tests (mocked ROS)
+        run: |
+          PYTHONPATH=src/slam pytest src/slam/test/ \
+            --ignore=src/slam/test/test_copyright.py \
+            --ignore=src/slam/test/test_flake8.py \
+            --ignore=src/slam/test/test_pep257.py \
+            -v
+
+      - name: Run trackmate-show unit tests
+        run: python -m unittest discover -s deploy/pi5/trackmate-show/tests -v
+
+      - name: Run Jetson UPS Module C monitor unit tests
+        run: python -m unittest discover -s deploy/jetson/ups-module-c/tests -v
+
+      - name: Run battery watchdog unit tests
+        run: python -m unittest discover -s deploy/battery-watchdog -p "test_*.py" -v
+
+      - name: Shell script syntax check
+        run: |
+          bash -n deploy/pi5/trackmate-aurora-mode.sh
+          bash -n deploy/jetson/trackmate-jetson-health.sh
+          bash -n deploy/jetson/99-trackmate-aurora
