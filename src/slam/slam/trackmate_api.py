@@ -56,6 +56,14 @@ except ImportError:  # pragma: no cover
 
 
 try:
+    from slam.api_auth import (
+        ApiAuthPolicy,
+        DEFAULT_GUEST_TOKEN_FILE,
+        DEFAULT_TOKEN_FILE,
+        SAFE_GUEST_SHOWS,
+        extract_token_from_headers,
+        load_token_file,
+    )
     from slam.charging_detector import (
         CHARGING_FLOAT_RAIL_MV,
         CHARGING_UNPLUG_OVERRIDE_SEC,
@@ -72,6 +80,14 @@ try:
         evaluate_auto_localize_override,
     )
 except ImportError:  # pragma: no cover
+    from api_auth import (  # type: ignore
+        ApiAuthPolicy,
+        DEFAULT_GUEST_TOKEN_FILE,
+        DEFAULT_TOKEN_FILE,
+        SAFE_GUEST_SHOWS,
+        extract_token_from_headers,
+        load_token_file,
+    )
     from charging_detector import (  # type: ignore
         CHARGING_FLOAT_RAIL_MV,
         CHARGING_UNPLUG_OVERRIDE_SEC,
@@ -258,6 +274,8 @@ class TrackMateApiNode(Node):
         self.declare_parameter('auto_localize_batt_wait_sec', DEFAULT_AUTO_LOCALIZE_BATT_WAIT_SEC)
         self.declare_parameter('api_token', os.environ.get('TRACKMATE_API_TOKEN', ''))
         self.declare_parameter('api_token_file', DEFAULT_TOKEN_FILE)
+        self.declare_parameter('api_guest_token', os.environ.get('TRACKMATE_GUEST_TOKEN', ''))
+        self.declare_parameter('api_guest_token_file', DEFAULT_GUEST_TOKEN_FILE)
         self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
@@ -276,12 +294,24 @@ class TrackMateApiNode(Node):
         self.auto_localize_batt_wait_sec = float(self.get_parameter('auto_localize_batt_wait_sec').value)
         self.api_token = str(self.get_parameter('api_token').value).strip()
         token_file = str(self.get_parameter('api_token_file').value).strip()
-        if not self.api_token and token_file and os.path.isfile(token_file):
+        if not self.api_token and token_file:
             try:
-                with open(token_file, 'r', encoding='utf-8') as tf:
-                    self.api_token = tf.read().strip()
+                self.api_token = load_token_file(token_file)
             except Exception as exc:
                 self.get_logger().warn(f'Could not read api_token_file {token_file}: {exc}')
+
+        self.api_guest_token = str(self.get_parameter('api_guest_token').value).strip()
+        guest_token_file = str(self.get_parameter('api_guest_token_file').value).strip()
+        if not self.api_guest_token and guest_token_file:
+            try:
+                self.api_guest_token = load_token_file(guest_token_file)
+            except Exception as exc:
+                self.get_logger().warn(f'Could not read api_guest_token_file {guest_token_file}: {exc}')
+
+        self.auth_policy = ApiAuthPolicy(
+            master_token=self.api_token,
+            guest_token=self.api_guest_token,
+        )
         self.battery_stale_sec = float(self.get_parameter('battery_stale_sec').value)
         self.map_frame = str(self.get_parameter('map_frame').value)
         self.base_frame = str(self.get_parameter('base_frame').value)
@@ -373,10 +403,15 @@ class TrackMateApiNode(Node):
         self._httpd = self._create_http_server()
         self._http_thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._http_thread.start()
+        if not self.auth_policy.has_master:
+            self.get_logger().warn(
+                'SECURITY: No master api_token configured — master POST endpoints are FAIL-CLOSED (HTTP 403). '
+                f'Create {DEFAULT_TOKEN_FILE} or set TRACKMATE_API_TOKEN to enable POST control.'
+            )
         self.get_logger().info(
             f'TrackMate API listening on http://{self.bind_host}:{self.port} '
             f'({len(self.rooms)} rooms loaded, map={"ok" if self.map_png else "missing"}, '
-            f'post_auth={"enabled" if self.api_token else "open"})'
+            f'post_auth={"master+guest" if (self.auth_policy.has_master and self.auth_policy.has_guest) else ("master" if self.auth_policy.has_master else "FAIL-CLOSED")})'
         )
 
     def _load_rooms(self) -> None:
@@ -1404,16 +1439,12 @@ class TrackMateApiNode(Node):
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _is_authorized(self) -> bool:
-                expected = node.api_token
-                if not expected:
-                    return True
-                auth = self.headers.get('Authorization', '').strip()
-                if auth.lower().startswith('bearer '):
-                    provided = auth[7:].strip()
-                else:
-                    provided = self.headers.get('X-TrackMate-Token', '').strip()
-                return bool(provided) and hmac.compare_digest(provided, expected)
+            def _authorize_post(self, path: str):
+                provided = extract_token_from_headers(
+                    authorization=self.headers.get('Authorization', ''),
+                    x_trackmate_token=self.headers.get('X-TrackMate-Token', ''),
+                )
+                return node.auth_policy.authorize_post(path, provided)
 
             def do_OPTIONS(self) -> None:
                 self.send_response(204)
@@ -1444,8 +1475,9 @@ class TrackMateApiNode(Node):
                 parsed_url = urllib.parse.urlparse(self.path)
                 path = parsed_url.path.rstrip('/')
                 query = urllib.parse.parse_qs(parsed_url.query)
-                if not self._is_authorized():
-                    self._send_json(401, {'ok': False, 'error': 'Unauthorized'})
+                decision = self._authorize_post(path)
+                if not decision.allowed:
+                    self._send_json(decision.status_code, {'ok': False, 'error': decision.error})
                     return
                 # Safely parse & drain request body
                 body_data: dict[str, Any] = {}
@@ -1494,6 +1526,18 @@ class TrackMateApiNode(Node):
                 elif path == '/api/explore/stop':
                     code, payload = node.set_explore(False)
                     self._send_json(code, payload)
+                elif path.startswith('/api/show/'):
+                    show_name = urllib.parse.unquote(path[len('/api/show/'):]).strip().lower()
+                    if show_name not in SAFE_GUEST_SHOWS:
+                        self._send_json(400, {'ok': False, 'error': f'Unsupported show: {show_name}'})
+                    else:
+                        self._send_json(200, {
+                            'ok': True,
+                            'show': show_name,
+                            'lights_only': True,
+                            'role': decision.role,
+                            'message': f'Accepted lights-only show request: {show_name}',
+                        })
                 else:
                     self._send_json(404, {'ok': False, 'error': f'Not found: {path}'})
 
