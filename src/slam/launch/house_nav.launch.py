@@ -58,6 +58,7 @@ def launch_setup(context):
     enable_camera_stream = LaunchConfiguration('enable_camera_stream', default='true').perform(context)
     enable_local_camera = LaunchConfiguration('enable_local_camera', default='true').perform(context)
     camera_stream_port = int(LaunchConfiguration('camera_stream_port', default='8080').perform(context))
+    camera_stream_address = LaunchConfiguration('camera_stream_address', default='0.0.0.0').perform(context)
     camera_rgb_only = LaunchConfiguration('camera_rgb_only', default='true').perform(context)
     enable_rosbridge = LaunchConfiguration('enable_rosbridge', default='true').perform(context)
     rosbridge_port = int(LaunchConfiguration('rosbridge_port', default='9090').perform(context))
@@ -329,6 +330,7 @@ def launch_setup(context):
             output='screen',
             parameters=[{
                 'port': camera_stream_port,
+                'address': camera_stream_address,
                 'default_stream_type': 'mjpeg',
                 'ros_threads': 2,
             }],
@@ -401,6 +403,7 @@ def launch_setup(context):
         DeclareLaunchArgument('enable_camera_stream', default_value='true'),
         DeclareLaunchArgument('enable_local_camera', default_value='true'),
         DeclareLaunchArgument('camera_stream_port', default_value='8080'),
+        DeclareLaunchArgument('camera_stream_address', default_value='0.0.0.0'),
         DeclareLaunchArgument('camera_rgb_only', default_value='true'),
         DeclareLaunchArgument('enable_rosbridge', default_value='true'),
         DeclareLaunchArgument('rosbridge_port', default_value='9090'),
