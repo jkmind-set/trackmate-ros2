@@ -1,0 +1,6 @@
+# Scoped least-privilege NOPASSWD sudoers for trackmate-jetson
+# Install with:
+#   sudo install -m 0440 -o root -g root deploy/jetson/sudoers.trackmate-jetson-power /etc/sudoers.d/trackmate-jetson-power
+#   sudo visudo -cf /etc/sudoers.d/trackmate-jetson-power
+
+johnk ALL=(root) NOPASSWD: /usr/sbin/poweroff, /usr/sbin/reboot, /usr/sbin/shutdown -h now, /usr/bin/systemctl start trackmate-jetson-aurora.service, /usr/bin/systemctl stop trackmate-jetson-aurora.service, /usr/bin/systemctl restart trackmate-jetson-aurora.service
