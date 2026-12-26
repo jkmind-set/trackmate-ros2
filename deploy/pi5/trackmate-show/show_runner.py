@@ -763,7 +763,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 os.remove(PID_FILE)
         except OSError:
             pass
-        ctl.close(turn_off=(args.show == 'off' or ctl.stop_requested))
+        ctl.close(turn_off=True)
 
 
 if __name__ == '__main__':
