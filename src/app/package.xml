@@ -3,9 +3,9 @@
 <package format="3">
   <name>app</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>TrackMate high-level robot application nodes (LiDAR guard, line following, object tracking).</description>
   <maintainer email="1270161395@qq.com">ubuntu</maintainer>
-  <license>TODO: License declaration</license>
+  <license>GPL-3.0-only</license>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

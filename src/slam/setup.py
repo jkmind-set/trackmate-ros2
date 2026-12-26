@@ -6,7 +6,7 @@ package_name = 'slam'
 
 setup(
     name=package_name,
-    version='0.0.0',
+    version='0.1.0',
     packages=[package_name],
     data_files=[
         ('share/ament_index/resource_index/packages',
@@ -20,10 +20,10 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='ubuntu',
-    maintainer_email='1270161395@qq.com',
-    description='TODO: Package description',
-    license='TODO: License declaration',
+    maintainer='TrackMate Maintainers',
+    maintainer_email='jkmind-set@users.noreply.github.com',
+    description='TrackMate 2D/3D SLAM, frozen-map Nav2 house navigation, HTTP companion API, and safety guards.',
+    license='GPL-3.0-only',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [

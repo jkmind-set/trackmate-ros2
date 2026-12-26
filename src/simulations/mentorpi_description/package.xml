@@ -3,9 +3,9 @@
 <package format="3">
   <name>mentorpi_description</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>TrackMate URDF/Xacro robot description and meshes.</description>
   <maintainer email="ubuntu@todo.todo">ubuntu</maintainer>
-  <license>TODO: License declaration</license>
+  <license>GPL-3.0-only</license>
 
   <depend>rclpy</depend>
 

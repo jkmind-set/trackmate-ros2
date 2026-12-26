@@ -20,8 +20,8 @@ setup(
     zip_safe=True,
     maintainer='ubuntu',
     maintainer_email='1270161395@qq.com',
-    description='TODO: Package description',
-    license='TODO: License declaration',
+    description='TrackMate Nav2 2D and RTAB-Map 3D navigation launch and parameter configs.',
+    license='GPL-3.0-only',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [

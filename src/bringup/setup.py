@@ -18,8 +18,8 @@ setup(
     zip_safe=True,
     maintainer='ubuntu',
     maintainer_email='1270161395@qq.com',
-    description='TODO: Package description',
-    license='TODO: License declaration',
+    description='TrackMate system startup launch files and hardware bringup scripts.',
+    license='GPL-3.0-only',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [

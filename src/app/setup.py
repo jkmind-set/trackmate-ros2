@@ -19,8 +19,8 @@ setup(
     zip_safe=True,
     maintainer='ubuntu',
     maintainer_email='1270161395@qq.com',
-    description='TODO: Package description',
-    license='TODO: License declaration',
+    description='TrackMate high-level robot application nodes (LiDAR guard, line following, object tracking).',
+    license='GPL-3.0-only',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
