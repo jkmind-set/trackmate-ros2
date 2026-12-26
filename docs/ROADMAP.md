@@ -33,7 +33,8 @@
 - [ ] **Real-Time GPU Perception (Jetson):** Local object/person detection, scene understanding, and camera-based chess board change detection (confirm-by-voice).
 - [ ] **Auto-Charging Dock:** Reliable self-docking prerequisite before ever enabling `auto_patrol_enabled`.
 
-### Phase C — Onboard Manipulator Arm (Eye-in-Hand — Planned)
-- [ ] **Arm Mounted on TrackMate:** Mount arm on top of the planned **3-plate stack** with its own **separate fused 7.4 V servo rail** off the planned `10000 mAh` main pack.
-- [ ] **Eye-in-Hand Vision:** Mount **Aurora 930 Pro above the gripper** (USB 3 to Jetson) for elevated room look-around, board vision, and visual servoing.
-- [ ] **Split Arm Control & Safety Veto:** **Jetson** acts as vision + arm-motion boss (**MoveIt / vision-guided grasping**), **arm STM32** is muscle only, and **Pi 5** holds overall boss authority + hard safety veto (**no arm motion while driving**).
+### Phase C — Onboard Manipulator Arm: Yahboom DOFBOT SE Standard Kit *(Ordered, Integration Prep in Progress)*
+- [ ] **Pre-Arrival Integration Prep:** Reach/grasp mocks (`< 30 cm` grasp radius + drive-to-reposition workflow), tracked-chassis ballast test, and Jetson/Pi 5 port & GPIO audit.
+- [ ] **On-Arrival Hardware Verification & Mounting:** Verify base footprint / hole pattern and exact arm power rating on arrival; mount **on TrackMate** (never desk-mounted) on top of the **3-plate stack** with **Aurora 930 Pro eye-in-hand on top above the gripper**.
+- [ ] **Split Arm Control & Safety Veto:** **Jetson** owns Aurora vision + arm motion (**MoveIt / vision-guided grasping**), **arm STM32** is muscle only (**serial to Jetson**), and **Pi 5** holds overall boss authority + hard safety veto (**no arm motion while driving**).
+- [ ] **Physical Chess Board Play:** End-to-end board vision + `< 30 cm` grasp radius with TrackMate driving to reposition between moves (arm stationary while driving).

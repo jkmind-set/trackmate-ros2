@@ -1,6 +1,6 @@
 # TrackMate Hardware & Dual-Compute Architecture
 
-> **Status:** Base Raspberry Pi 5 navigation, safety, voice, and chess stack is live in production. **Jetson Orin Nano Super** (`trackmate-jetson`) vision coprocessor is **live** on **L4T R39.2.2 / JetPack 7.2** (Ubuntu 24.04 headless `multi-user.target`, `MAXN_SUPER`, **Samsung 990 PRO 1 TB NVMe**, **ROS 2 Jazzy native**), running Aurora 930 Pro natively on Jetson USB 3 over a dedicated **1 Gbps Ethernet** link to Pi 5. Physical deck/power-rail mounting and future onboard manipulator arm remain pending. No driving or safety defaults are changed by this architecture.
+> **Status:** Base Raspberry Pi 5 navigation, safety, voice, and chess stack is live in production. **Jetson Orin Nano Super** (`trackmate-jetson`) vision coprocessor is **live** on **L4T R39.2.2 / JetPack 7.2** (Ubuntu 24.04 headless `multi-user.target`, `MAXN_SUPER`, **Samsung 990 PRO 1 TB NVMe**, **ROS 2 Jazzy native**), running Aurora 930 Pro natively on Jetson USB 3 over a dedicated **1 Gbps Ethernet** link to Pi 5. Stacked-plate rebuild, ordered power upgrades, and the ordered **Yahboom DOFBOT SE Standard Kit** onboard arm (integration prep in progress) are not yet installed. No driving or safety defaults are changed by this architecture.
 
 ---
 
@@ -36,7 +36,7 @@ TrackMate uses a strict **single-boss / isolated-coprocessor** split so heavy GP
 | **Voice & Chess** (`trackmate-voice.service`, WonderEcho, PTE, Chess Arbitrator, Stockfish) | **Raspberry Pi 5 (Overall Boss)** | Host systemd + USB audio/serial | Independent of Docker and independent of Jetson |
 | **Aurora 930 Pro RGB-D Camera** | **Jetson Orin Nano Super** | **USB 3 directly to Jetson** *(live; temporary Pi 5 USB fallback via `trackmate-aurora-mode demo`)* | Frees Pi 5 USB bus/power and feeds GPU directly |
 | **GPU Vision & Future Arm Motion** (detection, depth, **MoveIt / vision-guided grasping**) | **Jetson Orin Nano Super (Vision + Arm-Motion Boss)** | **Ethernet ROS 2** (`Pi 5 Humble ↔ Jetson Jazzy native`) | Plans and executes vision-guided arm trajectories subject to Pi 5 safety veto |
-| **Future Arm STM32 Actuator Bus** | **Arm STM32 (Muscle Only)** | Servo bus + separate fused `7.4 V` arm rail | Executes low-level servo commands only; no autonomy or drive authority |
+| **Arm STM32 Actuator Bus *(ordered, not installed)*** | **Arm STM32 (Muscle Only)** | **Serial to Jetson** + separate fused arm power rail | Executes low-level servo commands from Jetson only; no autonomy or drive authority |
 
 ### Hard Safety Invariant
 - **Jetson crash = vision & arm stop, Pi 5 driving stays 100% safe.**
@@ -73,14 +73,21 @@ TrackMate uses a strict **single-boss / isolated-coprocessor** split so heavy GP
 
 ---
 
-## 4. Future Manipulator Arm (Onboard TrackMate — Planned)
+## 4. Onboard Manipulator Arm — Yahboom DOFBOT SE Standard Kit *(Ordered, Not Installed)*
 
-- **Mounting:** Mounted on top of the **planned 3-plate stack** (`148 × 228 mm`).
-- **Eye-in-Hand Camera:** The **Aurora 930 Pro** RGB-D camera will mount **eye-in-hand above the gripper**, connecting via **USB 3 to the Jetson Orin Nano Super** — providing both mobile room look-around (with pitch/pan mobility from the arm) and close-up manipulation/board-vision viewpoints.
-- **Actuation, Ownership & Safety:**
-  - **Jetson Orin Nano Super** is the **vision + arm-motion boss** (Aurora perception, **MoveIt / vision-guided grasping**).
-  - **Arm STM32** is **muscle only** (low-level servo execution on a separate fused `7.4 V` rail off the planned `10000 mAh` main pack).
-  - **Raspberry Pi 5** remains the **overall boss** with a hard **safety veto** (**no arm motion while driving**, E-STOP, battery/Nav2 ownership).
+- **Status:** **Ordered** (not yet delivered/installed; integration prep in progress).
+- **Mounting:** Mounts **on TrackMate** (never desk-mounted), on the top plate of the **stacked-plate rebuild** (`148 × 228 mm`, 3-plate stack).
+- **Eye-in-Hand Camera:** **Aurora 930 Pro** RGB-D camera mounts **eye-in-hand on top above the gripper** (USB 3 to Jetson) — providing both mobile room look-around and close-up grasping/board-vision viewpoints.
+- **Architecture & Safety:**
+  - **Raspberry Pi 5** = **overall boss** (Nav2, LiDAR, drive STM32, safety, voice, chess, battery, and hard **safety veto — no arm motion while driving**).
+  - **Jetson Orin Nano Super** = **vision + arm-motion boss** (owns Aurora 930 perception and **MoveIt / vision-guided grasping**).
+  - **Arm STM32** = **muscle only**, connected via **serial to Jetson** (power rating to be verified on arrival).
+- **Chess Goal:** Physical board play — grasp radius is **`< 30 cm`**, so TrackMate drives to reposition between moves (arm stationary while driving under Pi 5 veto).
+- **Pre-Arrival & On-Arrival Prep Still Owed:**
+  - Reach/grasp mocks (MoveIt / geometry checks)
+  - Ballast / center-of-gravity test on tracked chassis
+  - Jetson + Pi 5 port/GPIO audit
+  - Verify physical base footprint / mounting hole pattern and exact arm power rating on arrival
 
 ---
 
@@ -107,7 +114,7 @@ TrackMate uses a strict **single-boss / isolated-coprocessor** split so heavy GP
 - [x] Verify stationary fault isolation: Jetson powered off leaves Pi 5 Nav2, LiDAR, watchdogs, 9-topic read-only rosbridge, and voice unaffected
 - [ ] Run full live Jetson-off Nav2 drive + Jetson-back-on camera recovery gate
 - [ ] Mount **planned stacked `148 × 228 mm` plates** (deck → Plate 1 `~60 mm`, Plate 1 → Plate 2 `~50 mm`, eventually 3 plates) and install the **ordered power hardware *(not installed yet)***: 2S2P `7.4 V` `10000 mAh` 8 A BMS main pack, 4S1P `14.8 V` `5000 mAh` direct Jetson pack + `16.8 V` charger, and Waveshare UPS Module C (`3×21700`, I2C monitor in `deploy/jetson/ups-module-c/`)
-- [ ] Integrate future onboard arm on top of the 3-plate stack (Aurora eye-in-hand above gripper; Jetson MoveIt/vision-guided arm motion, arm STM32 muscle only, Pi 5 safety veto — no arm motion while driving)
+- [ ] Integrate ordered **Yahboom DOFBOT SE Standard Kit** arm *(not yet delivered/installed)* on top of the 3-plate stack (never desk-mounted; Aurora eye-in-hand above gripper; Jetson MoveIt/vision-guided arm motion, arm STM32 muscle only via serial to Jetson, Pi 5 safety veto — no arm motion while driving; owed: reach/grasp mocks, ballast test, port/GPIO audit, and on-arrival base footprint/hole-pattern & power-rating verification)
 
 ---
 
