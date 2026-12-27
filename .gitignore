@@ -60,3 +60,9 @@ CATKIN_IGNORE
 
 # Large mesh exceeding GitHub 100 MB limit
 src/simulations/mentorpi_description/meshes/tank/wheel_link.stl
+
+# Persistent runtime SQLite memory DB
+*.db
+*.db-wal
+*.db-shm
+trackmate_memory.db*

@@ -130,3 +130,36 @@ class ApiAuthPolicy:
             role='',
             error='Unauthorized',
         )
+
+    def authorize_master(self, provided_token: str) -> AuthDecision:
+        """Fail-closed master-only check (used for sensitive GET endpoints like /api/memory/*)."""
+        if not self.has_master:
+            return AuthDecision(
+                allowed=False,
+                status_code=403,
+                role='',
+                error='Endpoint disabled: no master API token configured',
+            )
+        token = (provided_token or '').strip()
+        if not token:
+            return AuthDecision(
+                allowed=False,
+                status_code=401,
+                role='',
+                error='Unauthorized',
+            )
+        if hmac.compare_digest(token, self.master_token):
+            return AuthDecision(allowed=True, status_code=200, role='master')
+        if self.has_guest and hmac.compare_digest(token, self.guest_token):
+            return AuthDecision(
+                allowed=False,
+                status_code=403,
+                role='guest',
+                error='Forbidden: master token required for this endpoint',
+            )
+        return AuthDecision(
+            allowed=False,
+            status_code=401,
+            role='',
+            error='Unauthorized',
+        )

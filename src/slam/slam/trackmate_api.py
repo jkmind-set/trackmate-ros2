@@ -74,6 +74,13 @@ try:
         SCAN_STALE_SEC,
         compute_sector_clearances,
     )
+    from slam.memory_store import (
+        DEFAULT_MEMORY_DB_PATH,
+        TrackMateMemoryStore,
+        VALID_NOTE_TYPES,
+        compute_params_hash,
+        compute_sector_mins,
+    )
     from slam.rumi_room_nav_guard import (
         RoomTarget,
         SafetySnapshot,
@@ -108,6 +115,13 @@ except ImportError:  # pragma: no cover
         ManualDriveGuard,
         SCAN_STALE_SEC,
         compute_sector_clearances,
+    )
+    from memory_store import (  # type: ignore
+        DEFAULT_MEMORY_DB_PATH,
+        TrackMateMemoryStore,
+        VALID_NOTE_TYPES,
+        compute_params_hash,
+        compute_sector_mins,
     )
     from rumi_room_nav_guard import (  # type: ignore
         RoomTarget,
@@ -299,6 +313,7 @@ class TrackMateApiNode(Node):
         self.declare_parameter('api_guest_token', os.environ.get('TRACKMATE_GUEST_TOKEN', ''))
         self.declare_parameter('api_guest_token_file', DEFAULT_GUEST_TOKEN_FILE)
         self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
+        self.declare_parameter('memory_db_path', DEFAULT_MEMORY_DB_PATH)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
 
@@ -419,6 +434,22 @@ class TrackMateApiNode(Node):
         # Manual joystick drive guard + 20 Hz dead-man watchdog (0.5 s expiry)
         self._drive_guard = ManualDriveGuard()
         self._latest_scan_at = 0.0
+        self._joystick_session_active = False
+        self._last_obstacle_fail_at = 0.0
+        self._low_battery_logged = False
+        self._last_logged_room: str | None = None
+        self.memory_db_path = str(self.get_parameter('memory_db_path').value).strip() or DEFAULT_MEMORY_DB_PATH
+        try:
+            self.memory: TrackMateMemoryStore | None = TrackMateMemoryStore(self.memory_db_path)
+        except Exception as exc:
+            self.get_logger().warn(f'Could not open memory DB {self.memory_db_path}: {exc}')
+            self.memory = None
+        slam_cfg_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(self.rooms_yaml))), 'config')
+        self._params_hash = compute_params_hash([
+            self.rooms_yaml,
+            os.path.join(slam_cfg_dir, 'explore_dwb_params.yaml'),
+            os.path.join(slam_cfg_dir, 'explore_nav2_params.yaml'),
+        ])
         self.create_timer(0.05, self._drive_deadman_tick)
 
         # TF2 listener fallback (covers slam_toolbox mode where /amcl_pose isn't published)
@@ -507,12 +538,98 @@ class TrackMateApiNode(Node):
             self.cmd_vel_pub.publish(zero)
             self.ctrl_cmd_vel_pub.publish(zero)
 
+    def _current_scan_sectors_locked(self) -> dict[str, float | None]:
+        scan = self._latest_scan
+        if scan is None or (time.monotonic() - self._latest_scan_at) > SCAN_STALE_SEC:
+            return {'scan_min': None, 'front': None, 'left': None, 'right': None, 'rear': None}
+        return compute_sector_mins(
+            scan.ranges,
+            scan.angle_min,
+            scan.angle_increment,
+            scan.range_min,
+            scan.range_max,
+        )
+
+    def _log_event_safe(
+        self,
+        event_type: str,
+        *,
+        room: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        if self.memory is None:
+            return
+        with self._lock:
+            px = self.pose_x if self.pose_known else None
+            py = self.pose_y if self.pose_known else None
+            pyaw = self.pose_yaw if self.pose_known else None
+            bmv = self.battery_mv
+            rm = room
+            if rm is None and self.pose_known:
+                rm, _ = self._nearest_room(self.pose_x, self.pose_y)
+        try:
+            self.memory.log_event(
+                event_type,
+                room=rm,
+                x=px,
+                y=py,
+                yaw=pyaw,
+                battery_mv=bmv,
+                detail=detail,
+            )
+        except Exception as exc:
+            self.get_logger().warn(f'Memory log_event({event_type}) failed: {exc}')
+
+    def _log_failure_safe(
+        self,
+        *,
+        reason: str,
+        goal_room: str | None = None,
+        outcome: str = 'stopped',
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        if self.memory is None:
+            return
+        with self._lock:
+            pose = (
+                {'x': self.pose_x, 'y': self.pose_y, 'yaw': self.pose_yaw}
+                if self.pose_known
+                else None
+            )
+            unc = self.pose_uncertainty
+            bmv = self.battery_mv
+            sectors = self._current_scan_sectors_locked()
+            g_room = goal_room if goal_room is not None else self.target_room
+        scan_min = sectors.get('scan_min')
+        sector_mins = {k: sectors[k] for k in ('front', 'left', 'right', 'rear')}
+        try:
+            self.memory.log_failure(
+                reason=reason,
+                goal_room=g_room,
+                pose=pose,
+                uncertainty=unc,
+                scan_min=scan_min,
+                sector_mins=sector_mins,
+                battery_mv=bmv,
+                params_hash=self._params_hash,
+                outcome=outcome,
+                detail=detail,
+            )
+        except Exception as exc:
+            self.get_logger().warn(f'Memory log_failure({reason}) failed: {exc}')
+
     def _drive_deadman_tick(self) -> None:
+        ended_session = False
         with self._lock:
             expired = self._drive_guard.check_deadman(time.monotonic())
+            if expired and self._joystick_session_active:
+                self._joystick_session_active = False
+                ended_session = True
         if expired:
             self._publish_drive_zero()
             self.get_logger().info('Manual drive dead-man expired (0.5s) — velocity zeroed')
+        if ended_session:
+            self._log_event_safe('joystick_end', detail={'reason': 'deadman_timeout'})
 
     def manual_drive(
         self,
@@ -522,6 +639,9 @@ class TrackMateApiNode(Node):
         unplugged_confirmed: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         now = time.monotonic()
+        started_session = False
+        log_obstacle = False
+        obstacle_detail: dict[str, Any] | None = None
         with self._lock:
             nav_busy = (
                 self.nav_state in ('navigating', 'recovering')
@@ -555,6 +675,21 @@ class TrackMateApiNode(Node):
                 rear_clearance_m=rear_m,
                 scan_fresh=scan_fresh,
             )
+            if decision.allowed and not decision.should_zero and (
+                abs(decision.linear_x) > 0.0 or abs(decision.angular_z) > 0.0
+            ):
+                if not self._joystick_session_active:
+                    self._joystick_session_active = True
+                    started_session = True
+            blocked_reason = str(decision.payload.get('blocked_reason') or '')
+            if blocked_reason.startswith('obstacle_') and (now - self._last_obstacle_fail_at) >= 3.0:
+                self._last_obstacle_fail_at = now
+                log_obstacle = True
+                obstacle_detail = {
+                    'blocked_reason': blocked_reason,
+                    'clearance_m': decision.payload.get('clearance_m'),
+                    'halt_distance_m': decision.payload.get('halt_distance_m'),
+                }
 
         if decision.allowed and not decision.should_zero and (
             abs(decision.linear_x) > 0.0 or abs(decision.angular_z) > 0.0
@@ -566,12 +701,28 @@ class TrackMateApiNode(Node):
         elif decision.should_zero:
             self._publish_drive_zero()
 
+        if started_session:
+            self._log_event_safe('joystick_start')
+        if log_obstacle:
+            self._log_failure_safe(
+                reason='obstacle_halt',
+                goal_room=None,
+                outcome='stopped',
+                detail=obstacle_detail,
+            )
+
         return decision.status_code, decision.payload
 
     def manual_drive_stop(self) -> tuple[int, dict[str, Any]]:
+        ended_session = False
         with self._lock:
             decision = self._drive_guard.stop()
+            if self._joystick_session_active:
+                self._joystick_session_active = False
+                ended_session = True
         self._publish_drive_zero()
+        if ended_session:
+            self._log_event_safe('joystick_end', detail={'reason': 'explicit_stop'})
         return decision.status_code, decision.payload
 
     # ---------- ROS Callbacks ----------
@@ -579,13 +730,28 @@ class TrackMateApiNode(Node):
     def _battery_cb(self, msg: UInt16) -> None:
         mv = int(msg.data)
         now = time.monotonic()
+        low_batt_edge = False
+        charge_event: str | None = None
+        charge_src: str | None = None
         with self._lock:
             self.battery_mv = mv
             self.battery_pct = battery_mv_to_pct(mv)
             self.battery_updated_at = now
-            self._update_charging_state_locked(now, mv)
+            charge_event = self._update_charging_state_locked(now, mv)
+            charge_src = self.charging_source
+            if self.battery_pct < LOW_BATTERY_PCT and not self._low_battery_logged:
+                self._low_battery_logged = True
+                low_batt_edge = True
+            elif self.battery_pct >= LOW_BATTERY_PCT + 5:
+                self._low_battery_logged = False
+        if charge_event == 'detected':
+            self._log_event_safe('charging_start', detail={'source': charge_src})
+        elif charge_event == 'disconnected':
+            self._log_event_safe('charging_stop')
+        if low_batt_edge:
+            self._log_event_safe('low_battery', detail={'battery_pct': self.battery_pct})
 
-    def _update_charging_state_locked(self, now: float, mv: int) -> None:
+    def _update_charging_state_locked(self, now: float, mv: int) -> str | None:
         """Detect charger connection from voltage jump, sustained CC rise, or >=8200 mV float rail."""
         vel_fresh = (now - self.cmd_updated_at) < 1.5
         cmd_moving = vel_fresh and (abs(self.linear_x) > 0.015 or abs(self.angular_z) > 0.06)
@@ -600,6 +766,7 @@ class TrackMateApiNode(Node):
             )
         elif event == 'disconnected':
             self.get_logger().info(f'Charger disconnected (recent={recent_avg:.0f} mV)')
+        return event
 
     def _amcl_pose_cb(self, msg: PoseWithCovarianceStamped) -> None:
         p = msg.pose.pose.position
@@ -658,6 +825,23 @@ class TrackMateApiNode(Node):
 
     def _maintenance_tick(self) -> None:
         self._save_last_pose(force=False)
+        departed_room: str | None = None
+        arrived_room: str | None = None
+        with self._lock:
+            pose_confident = self.pose_known and (
+                self.pose_uncertainty is None
+                or self.pose_uncertainty <= MAX_CONFIDENT_POSE_UNCERTAINTY
+            )
+            if pose_confident:
+                cur_rm, _ = self._nearest_room(self.pose_x, self.pose_y)
+                if cur_rm and cur_rm != self._last_logged_room:
+                    departed_room = self._last_logged_room
+                    self._last_logged_room = cur_rm
+                    arrived_room = cur_rm
+        if departed_room:
+            self._log_event_safe('room_departure', room=departed_room)
+        if arrived_room:
+            self._log_event_safe('room_arrival', room=arrived_room)
         now = time.monotonic()
         if self.auto_localize and not self._auto_localize_triggered:
             with self._lock:
@@ -1018,6 +1202,11 @@ class TrackMateApiNode(Node):
             self._state_changed_at = time.monotonic()
 
         self._dispatch_nav_waypoint(waypoints[0], key, seq, 0, len(waypoints))
+        self._log_event_safe(
+            'nav_goal',
+            room=key,
+            detail={'from_room': cur_room, 'waypoints': len(waypoints), 'seq': seq},
+        )
         self.get_logger().info(
             f"HTTP API: Sending TrackMate to '{key}' via {len(waypoints)} waypoint(s) [seq={seq}]"
         )
@@ -1091,6 +1280,9 @@ class TrackMateApiNode(Node):
         fb = feedback_msg.feedback
         pos = fb.current_pose.pose.position
         ori = fb.current_pose.pose.orientation
+        recovery_hit = False
+        goal_room: str | None = None
+        rec_count = 0
         with self._lock:
             if seq != self._nav_seq:
                 return
@@ -1098,12 +1290,22 @@ class TrackMateApiNode(Node):
             new_rec = int(fb.number_of_recoveries)
             if new_rec > self.recoveries:
                 self._last_recovery_at = time.monotonic()
+                recovery_hit = True
+                goal_room = self.target_room
+                rec_count = new_rec
             self.recoveries = new_rec
             self.pose_x = float(pos.x)
             self.pose_y = float(pos.y)
             self.pose_yaw = quaternion_to_yaw(ori.z, ori.w)
             self.pose_known = True
             self.pose_updated_at = time.monotonic()
+        if recovery_hit:
+            self._log_failure_safe(
+                reason='recovery_triggered',
+                goal_room=goal_room,
+                outcome='recovered',
+                detail={'recoveries': rec_count},
+            )
 
     def _nav_result_cb(self, future: Any, room_key: str, seq: int) -> None:
         try:
@@ -1115,6 +1317,8 @@ class TrackMateApiNode(Node):
         next_wp = None
         next_idx = 0
         total_wps = 0
+        outcome_event: tuple[str, dict[str, Any]] | None = None
+        failure_reason: str | None = None
         with self._lock:
             if seq != self._nav_seq:
                 return
@@ -1130,14 +1334,29 @@ class TrackMateApiNode(Node):
                     self._nav_waypoints = []
                     self.nav_state = 'arrived'
                     self.distance_remaining = 0.0
+                    outcome_event = ('arrived', {'recoveries': self.recoveries, 'seq': seq})
                     self.get_logger().info(f"Arrived at '{room_key}'")
             elif status == GoalStatus.STATUS_CANCELED:
                 self._nav_waypoints = []
                 self.nav_state = 'stopped'
+                outcome_event = ('canceled', {'seq': seq})
             else:
                 self._nav_waypoints = []
                 self.nav_state = 'failed'
+                outcome_event = ('failed', {'status': int(status), 'recoveries': self.recoveries, 'seq': seq})
+                failure_reason = 'plan_failure' if self.recoveries >= 1 else 'nav_aborted'
                 self.get_logger().warn(f"Navigation to '{room_key}' ended with status={status}")
+
+        if outcome_event is not None:
+            out_name, out_detail = outcome_event
+            self._log_event_safe('nav_outcome', room=room_key, detail={'outcome': out_name, **out_detail})
+        if failure_reason is not None:
+            self._log_failure_safe(
+                reason=failure_reason,
+                goal_room=room_key,
+                outcome='stopped',
+                detail={'status': int(status), 'recoveries': self.recoveries},
+            )
 
         if next_wp is not None:
             self._dispatch_nav_waypoint(next_wp, room_key, seq, next_idx, total_wps)
@@ -1145,7 +1364,11 @@ class TrackMateApiNode(Node):
     def emergency_stop(self) -> tuple[int, dict[str, Any]]:
         self.get_logger().warn('HTTP API: E-STOP triggered!')
         self._localize_cancel.set()
+        was_navigating = False
+        prev_target: str | None = None
         with self._lock:
+            was_navigating = self.nav_state in ('navigating', 'recovering')
+            prev_target = self.target_room
             self._nav_seq += 1
             stop_seq = self._nav_seq
             self._estop_cancel.clear()
@@ -1161,6 +1384,13 @@ class TrackMateApiNode(Node):
             self.exploring = False
             self.localizing = False
             self._state_changed_at = time.monotonic()
+
+        if was_navigating:
+            self._log_failure_safe(
+                reason='estop_during_nav',
+                goal_room=prev_target,
+                outcome='manual',
+            )
 
         # Also stop frontier_explorer if available
         if self.explore_stop_client.service_is_ready():
@@ -1601,6 +1831,13 @@ class TrackMateApiNode(Node):
                 )
                 return node.auth_policy.authorize_post(path, provided)
 
+            def _authorize_master(self):
+                provided = extract_token_from_headers(
+                    authorization=self.headers.get('Authorization', ''),
+                    x_trackmate_token=self.headers.get('X-TrackMate-Token', ''),
+                )
+                return node.auth_policy.authorize_master(provided)
+
             def do_OPTIONS(self) -> None:
                 self.send_response(204)
                 self.send_header('Access-Control-Allow-Origin', '*')
@@ -1609,7 +1846,9 @@ class TrackMateApiNode(Node):
                 self.end_headers()
 
             def do_GET(self) -> None:
-                path = urllib.parse.urlparse(self.path).path.rstrip('/')
+                parsed_url = urllib.parse.urlparse(self.path)
+                path = parsed_url.path.rstrip('/')
+                query = urllib.parse.parse_qs(parsed_url.query)
                 if path == '/api/health':
                     health = {'status': 'ok', 'app': 'trackmate_api'}
                     health.update(read_system_metrics())
@@ -1623,6 +1862,35 @@ class TrackMateApiNode(Node):
                         self._send_bytes(200, 'image/png', node.map_png)
                     else:
                         self._send_json(404, {'ok': False, 'error': 'Map PNG not available'})
+                elif path == '/api/memory/recent':
+                    decision = self._authorize_master()
+                    if not decision.allowed:
+                        self._send_json(decision.status_code, {'ok': False, 'error': decision.error})
+                        return
+                    if node.memory is None:
+                        self._send_json(503, {'ok': False, 'error': 'Memory store unavailable'})
+                        return
+                    try:
+                        lim = int((query.get('limit') or ['50'])[0])
+                    except ValueError:
+                        lim = 50
+                    ev_type = (query.get('type') or [''])[0].strip() or None
+                    events = node.memory.get_recent(limit=lim, event_type=ev_type)
+                    self._send_json(200, {'ok': True, 'count': len(events), 'events': events})
+                elif path == '/api/memory/failures':
+                    decision = self._authorize_master()
+                    if not decision.allowed:
+                        self._send_json(decision.status_code, {'ok': False, 'error': decision.error})
+                        return
+                    if node.memory is None:
+                        self._send_json(503, {'ok': False, 'error': 'Memory store unavailable'})
+                        return
+                    try:
+                        lim = int((query.get('limit') or ['20'])[0])
+                    except ValueError:
+                        lim = 20
+                    failures = node.memory.get_failures(limit=lim)
+                    self._send_json(200, {'ok': True, 'count': len(failures), 'failures': failures})
                 else:
                     self._send_json(404, {'ok': False, 'error': f'Not found: {path}'})
 
@@ -1693,6 +1961,23 @@ class TrackMateApiNode(Node):
                 elif path == '/api/explore/stop':
                     code, payload = node.set_explore(False)
                     self._send_json(code, payload)
+                elif path == '/api/memory/note':
+                    if node.memory is None:
+                        self._send_json(503, {'ok': False, 'error': 'Memory store unavailable'})
+                        return
+                    text = str(body_data.get('text') or '').strip()
+                    if not text:
+                        self._send_json(400, {'ok': False, 'error': 'Non-empty "text" field required'})
+                        return
+                    note_type = str(body_data.get('type') or 'note').strip().lower()
+                    if note_type not in VALID_NOTE_TYPES:
+                        note_type = 'note'
+                    note_room = str(body_data.get('room') or '').strip().lower() or None
+                    detail: dict[str, Any] = {'text': text[:500]}
+                    if isinstance(body_data.get('detail'), dict):
+                        detail.update(body_data['detail'])
+                    node._log_event_safe(note_type, room=note_room, detail=detail)
+                    self._send_json(201, {'ok': True, 'type': note_type, 'text': detail['text']})
                 elif path.startswith('/api/show/'):
                     show_name = urllib.parse.unquote(path[len('/api/show/'):]).strip().lower()
                     if show_name not in SAFE_GUEST_SHOWS:
@@ -1717,6 +2002,8 @@ class TrackMateApiNode(Node):
             self._httpd.server_close()
         except Exception:
             pass
+        if getattr(self, 'memory', None) is not None:
+            self.memory.close()
         return super().destroy_node()
 
 
