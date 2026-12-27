@@ -173,16 +173,45 @@ def test_dwb_min_vel_x_zero_backup_intact_and_study_door_waypoints():
     slam_root = Path(__file__).resolve().parents[1]
     dwb = yaml.safe_load((slam_root / 'config' / 'explore_dwb_params.yaml').read_text(encoding='utf-8'))
     assert dwb['controller_server']['ros__parameters']['FollowPath']['min_vel_x'] == 0.0
+    assert dwb['controller_server']['ros__parameters']['progress_checker']['movement_time_allowance'] == 10.0
 
     nav2 = yaml.safe_load((slam_root / 'config' / 'explore_nav2_params.yaml').read_text(encoding='utf-8'))
     assert 'backup' in nav2['behavior_server']['ros__parameters']['behavior_plugins']
 
     doorways = load_doorways_config(str(slam_root / 'maps' / 'house_rooms.yaml'))
     assert len(doorways) >= 1
+    study = RoomTarget(name='study', x=2.0, y=0.6, yaw=0.0, frame_id='map')
+
+    # From open Hall (far from doorway centerline): full 3-waypoint straight crossing
     wps = plan_room_transit_waypoints(
-        RoomTarget(name='study', x=2.0, y=0.6, yaw=0.0, frame_id='map'),
+        study,
         SafetySnapshot(pose_x=0.29, pose_y=-1.58, current_room='hall'),
         doorways,
     )
     assert len(wps) == 3
+    assert wps[0].transit_label == 'doorway_approach:study_door'
+    assert wps[1].transit_label == 'doorway_cross:study_door'
     assert wps[-1].name == 'study'
+
+    # Already in doorway pinch (-0.07, -0.37) entering Study: skip outside approach, go straight inside
+    wps_pinch_in = plan_room_transit_waypoints(
+        study,
+        SafetySnapshot(pose_x=-0.07, pose_y=-0.37, current_room='hallway'),
+        doorways,
+    )
+    assert len(wps_pinch_in) == 2
+    assert wps_pinch_in[0].transit_label == 'doorway_cross:study_door'
+    assert wps_pinch_in[0].x == 0.75
+    assert wps_pinch_in[-1].name == 'study'
+
+    # Already in doorway pinch (0.62, -0.15) exiting Study: skip inside approach, go straight outside
+    hall = RoomTarget(name='hall', x=0.4, y=-2.1, yaw=0.0, frame_id='map')
+    wps_pinch_out = plan_room_transit_waypoints(
+        hall,
+        SafetySnapshot(pose_x=0.62, pose_y=-0.15, current_room='study'),
+        doorways,
+    )
+    assert len(wps_pinch_out) == 2
+    assert wps_pinch_out[0].transit_label == 'doorway_cross:study_door'
+    assert wps_pinch_out[0].x == -0.35
+    assert wps_pinch_out[-1].name == 'hall'

@@ -460,6 +460,42 @@ def load_doorways_config(rooms_yaml: str) -> list[DoorwayCorridor]:
     return doorways
 
 
+def _in_doorway_pinch(
+    dw: DoorwayCorridor,
+    safety: SafetySnapshot,
+    *,
+    entering: bool,
+    half_width_m: float = 0.50,
+) -> bool:
+    """Return True if the robot is already inside the doorway corridor past its approach point.
+
+    When true, sending the robot back to the approach waypoint forces a tight U-turn
+    inside the doorframe; skipping straight to the cross waypoint clears the doorway cleanly.
+    """
+    if (
+        safety.pose_x is None
+        or safety.pose_y is None
+        or not math.isfinite(safety.pose_x)
+        or not math.isfinite(safety.pose_y)
+    ):
+        return False
+    dx = dw.inside_x - dw.outside_x
+    dy = dw.inside_y - dw.outside_y
+    length = math.hypot(dx, dy)
+    if length < 1e-3:
+        return False
+    ux, uy = dx / length, dy / length
+    rx = float(safety.pose_x) - dw.outside_x
+    ry = float(safety.pose_y) - dw.outside_y
+    along = rx * ux + ry * uy
+    perp = abs(rx * (-uy) + ry * ux)
+    if perp > half_width_m:
+        return False
+    if entering:
+        return 0.0 < along < length
+    return 0.0 < along < length
+
+
 def plan_room_transit_waypoints(
     target: RoomTarget,
     safety: SafetySnapshot,
@@ -468,6 +504,8 @@ def plan_room_transit_waypoints(
     """Return ordered `[approach, cross, ..., target]` waypoints for straight doorway crossings.
 
     If no configured doorway separates the robot's current side from `target`, returns `[target]`.
+    If the robot is already inside the doorway corridor pinch past the approach point, skips the
+    approach waypoint and proceeds directly to the cross waypoint.
     """
     if not doorways:
         return [target]
@@ -482,16 +520,17 @@ def plan_room_transit_waypoints(
         if robot_in_room and target.name != dw.room:
             # Exiting room -> align straight inside, cross straight outside, then go to target
             yaw = dw.exit_yaw
-            waypoints.append(
-                RoomTarget(
-                    name=target.name,
-                    x=dw.inside_x,
-                    y=dw.inside_y,
-                    yaw=yaw,
-                    frame_id=target.frame_id,
-                    transit_label=f'doorway_approach:{dw.name}',
+            if not _in_doorway_pinch(dw, safety, entering=False):
+                waypoints.append(
+                    RoomTarget(
+                        name=target.name,
+                        x=dw.inside_x,
+                        y=dw.inside_y,
+                        yaw=yaw,
+                        frame_id=target.frame_id,
+                        transit_label=f'doorway_approach:{dw.name}',
+                    )
                 )
-            )
             waypoints.append(
                 RoomTarget(
                     name=target.name,
@@ -505,16 +544,17 @@ def plan_room_transit_waypoints(
         elif (not robot_in_room) and target.name == dw.room:
             # Entering room -> align straight outside, cross straight inside, then go to target
             yaw = dw.enter_yaw
-            waypoints.append(
-                RoomTarget(
-                    name=target.name,
-                    x=dw.outside_x,
-                    y=dw.outside_y,
-                    yaw=yaw,
-                    frame_id=target.frame_id,
-                    transit_label=f'doorway_approach:{dw.name}',
+            if not _in_doorway_pinch(dw, safety, entering=True):
+                waypoints.append(
+                    RoomTarget(
+                        name=target.name,
+                        x=dw.outside_x,
+                        y=dw.outside_y,
+                        yaw=yaw,
+                        frame_id=target.frame_id,
+                        transit_label=f'doorway_approach:{dw.name}',
+                    )
                 )
-            )
             waypoints.append(
                 RoomTarget(
                     name=target.name,
