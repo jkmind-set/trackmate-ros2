@@ -991,7 +991,7 @@ class TrackMateApiNode(Node):
         )
 
         with self._lock:
-            cur_room = self._nearest_room_locked()[0] if self.pose_known else None
+            cur_room = self._nearest_room(self.pose_x, self.pose_y)[0] if self.pose_known else None
             safety = SafetySnapshot(
                 pose_x=self.pose_x if self.pose_known else None,
                 pose_y=self.pose_y if self.pose_known else None,
