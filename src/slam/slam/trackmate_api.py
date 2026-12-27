@@ -69,6 +69,11 @@ try:
         CHARGING_UNPLUG_OVERRIDE_SEC,
         ChargingDetector,
     )
+    from slam.drive_guard import (
+        ManualDriveGuard,
+        SCAN_STALE_SEC,
+        compute_sector_clearances,
+    )
     from slam.system_metrics import read_system_metrics
     from slam.scan_match_guard import (
         DEFAULT_FULL_HOUSE_MIN_MARGIN,
@@ -92,6 +97,11 @@ except ImportError:  # pragma: no cover
         CHARGING_FLOAT_RAIL_MV,
         CHARGING_UNPLUG_OVERRIDE_SEC,
         ChargingDetector,
+    )
+    from drive_guard import (  # type: ignore
+        ManualDriveGuard,
+        SCAN_STALE_SEC,
+        compute_sector_clearances,
     )
     from system_metrics import read_system_metrics  # type: ignore
     from scan_match_guard import (  # type: ignore
@@ -391,6 +401,11 @@ class TrackMateApiNode(Node):
         # Periodic pose persistence + optional auto-localize check
         self.create_timer(2.0, self._maintenance_tick)
 
+        # Manual joystick drive guard + 20 Hz dead-man watchdog (0.5 s expiry)
+        self._drive_guard = ManualDriveGuard()
+        self._latest_scan_at = 0.0
+        self.create_timer(0.05, self._drive_deadman_tick)
+
         # TF2 listener fallback (covers slam_toolbox mode where /amcl_pose isn't published)
         self.tf_buffer = None
         self.tf_listener = None
@@ -468,6 +483,80 @@ class TrackMateApiNode(Node):
     def _scan_cb(self, msg: LaserScan) -> None:
         with self._lock:
             self._latest_scan = msg
+            self._latest_scan_at = time.monotonic()
+
+    def _publish_drive_zero(self) -> None:
+        zero = Twist()
+        for _ in range(2):
+            self.cmd_vel_pub.publish(zero)
+            self.ctrl_cmd_vel_pub.publish(zero)
+
+    def _drive_deadman_tick(self) -> None:
+        with self._lock:
+            expired = self._drive_guard.check_deadman(time.monotonic())
+        if expired:
+            self._publish_drive_zero()
+            self.get_logger().info('Manual drive dead-man expired (0.5s) — velocity zeroed')
+
+    def manual_drive(
+        self,
+        raw_linear: Any,
+        raw_angular: Any,
+        *,
+        unplugged_confirmed: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            nav_busy = (
+                self.nav_state in ('navigating', 'recovering')
+                or self.exploring
+                or self.localizing
+            )
+            nav_state = self.nav_state
+            scan = self._latest_scan
+            scan_fresh = scan is not None and (now - self._latest_scan_at) <= SCAN_STALE_SEC
+            front_m: Optional[float] = None
+            rear_m: Optional[float] = None
+            if scan_fresh and scan is not None:
+                front_m, rear_m = compute_sector_clearances(
+                    scan.ranges,
+                    scan.angle_min,
+                    scan.angle_increment,
+                    scan.range_min,
+                    scan.range_max,
+                )
+            charger_block = self._check_drive_charger_guard(
+                unplugged_confirmed=unplugged_confirmed,
+            )
+            decision = self._drive_guard.evaluate_command(
+                raw_linear,
+                raw_angular,
+                now=now,
+                nav_busy=nav_busy,
+                nav_state=nav_state,
+                charger_block=charger_block,
+                front_clearance_m=front_m,
+                rear_clearance_m=rear_m,
+                scan_fresh=scan_fresh,
+            )
+
+        if decision.allowed and not decision.should_zero and (
+            abs(decision.linear_x) > 0.0 or abs(decision.angular_z) > 0.0
+        ):
+            cmd = Twist()
+            cmd.linear.x = decision.linear_x
+            cmd.angular.z = decision.angular_z
+            self.cmd_vel_pub.publish(cmd)
+        elif decision.should_zero:
+            self._publish_drive_zero()
+
+        return decision.status_code, decision.payload
+
+    def manual_drive_stop(self) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            decision = self._drive_guard.stop()
+        self._publish_drive_zero()
+        return decision.status_code, decision.payload
 
     # ---------- ROS Callbacks ----------
 
@@ -1510,7 +1599,19 @@ class TrackMateApiNode(Node):
                 elif path == '/api/unplug':
                     code, payload = node.confirm_unplugged()
                     self._send_json(code, payload)
+                elif path == '/api/drive':
+                    code, payload = node.manual_drive(
+                        body_data.get('linear', 0.0),
+                        body_data.get('angular', 0.0),
+                        unplugged_confirmed=unplugged_confirmed,
+                    )
+                    self._send_json(code, payload)
+                elif path == '/api/drive/stop':
+                    code, payload = node.manual_drive_stop()
+                    self._send_json(code, payload)
                 elif path == '/api/stop':
+                    with node._lock:
+                        node._drive_guard.stop()
                     code, payload = node.emergency_stop()
                     self._send_json(code, payload)
                 elif path == '/api/localize':
