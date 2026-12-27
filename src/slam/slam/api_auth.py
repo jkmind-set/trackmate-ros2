@@ -27,6 +27,7 @@ GUEST_ALLOWED_POST_PREFIXES = (
 
 SAFE_GUEST_SHOWS = frozenset({
     'christmas',
+    'birthday',
     'police',
     'radar',
     'fireworks',

@@ -54,6 +54,13 @@ try:
 except ImportError:  # pragma: no cover
     tf2_ros = None
 
+try:
+    from ros_robot_controller_msgs.msg import BuzzerState, RGBState, RGBStates
+except ImportError:  # pragma: no cover
+    BuzzerState = None  # type: ignore[assignment]
+    RGBState = None  # type: ignore[assignment]
+    RGBStates = None  # type: ignore[assignment]
+
 
 try:
     from slam.api_auth import (
@@ -80,6 +87,15 @@ try:
         VALID_NOTE_TYPES,
         compute_params_hash,
         compute_sector_mins,
+    )
+    from slam.show_guard import (
+        BRIDGE_SHOW_BY_NAME,
+        DANCE_MIN_CLEARANCE_M,
+        catalog_payload,
+        evaluate_show_start,
+        hsv_rgb,
+        play_melody_sequence,
+        should_run_patrol_lights,
     )
     from slam.rumi_room_nav_guard import (
         RoomTarget,
@@ -122,6 +138,15 @@ except ImportError:  # pragma: no cover
         VALID_NOTE_TYPES,
         compute_params_hash,
         compute_sector_mins,
+    )
+    from show_guard import (  # type: ignore
+        BRIDGE_SHOW_BY_NAME,
+        DANCE_MIN_CLEARANCE_M,
+        catalog_payload,
+        evaluate_show_start,
+        hsv_rgb,
+        play_melody_sequence,
+        should_run_patrol_lights,
     )
     from rumi_room_nav_guard import (  # type: ignore
         RoomTarget,
@@ -314,6 +339,7 @@ class TrackMateApiNode(Node):
         self.declare_parameter('api_guest_token_file', DEFAULT_GUEST_TOKEN_FILE)
         self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
         self.declare_parameter('memory_db_path', DEFAULT_MEMORY_DB_PATH)
+        self.declare_parameter('patrol_lights', False)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
 
@@ -417,10 +443,21 @@ class TrackMateApiNode(Node):
         self.create_subscription(Twist, 'cmd_vel', self._cmd_vel_cb, 10)
         self.create_subscription(LaserScan, 'scan_raw', self._scan_cb, 10)
 
-        # ROS publishers for E-STOP & instant AMCL pose seeding
+        # ROS publishers for E-STOP, instant AMCL pose seeding, and light/tune shows
         self.cmd_vel_pub = self.create_publisher(Twist, 'cmd_vel', 10)
         self.ctrl_cmd_vel_pub = self.create_publisher(Twist, '/controller/cmd_vel', 10)
         self.initialpose_pub = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
+        self.rgb_pub = self.create_publisher(RGBStates, '/ros_robot_controller/set_rgb', 10) if RGBStates is not None else None
+        self.buzzer_pub = self.create_publisher(BuzzerState, '/ros_robot_controller/set_buzzer', 10) if BuzzerState is not None else None
+
+        # Active show runner & optional patrol personality lights
+        self.patrol_lights_enabled: bool = bool(self.get_parameter('patrol_lights').value)
+        self._patrol_lights_active: bool = False
+        self._patrol_lights_phase: float = 0.0
+        self._show_stop_event = threading.Event()
+        self._show_thread: threading.Thread | None = None
+        self._active_show: dict[str, Any] | None = None
+        self._show_seq: int = 0
 
         # Nav2, AMCL global localization & frontier explorer clients
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
@@ -823,8 +860,325 @@ class TrackMateApiNode(Node):
             return None
         return key, float(cfg['x']), float(cfg['y'])
 
+    def _publish_rgb(self, c1: tuple[int, int, int], c2: tuple[int, int, int]) -> None:
+        if self.rgb_pub is None or RGBStates is None or RGBState is None:
+            return
+        msg = RGBStates()
+        msg.states = [
+            RGBState(index=1, red=int(c1[0]), green=int(c1[1]), blue=int(c1[2])),
+            RGBState(index=2, red=int(c2[0]), green=int(c2[1]), blue=int(c2[2])),
+        ]
+        try:
+            self.rgb_pub.publish(msg)
+        except Exception:
+            pass
+
+    def _publish_beep(self, freq: int, on_sec: float) -> None:
+        if self.buzzer_pub is None or BuzzerState is None:
+            return
+        b = BuzzerState()
+        b.freq = int(max(0, freq))
+        b.on_time = float(max(0.0, on_sec))
+        b.off_time = 0.02
+        b.repeat = 1
+        try:
+            self.buzzer_pub.publish(b)
+        except Exception:
+            pass
+
+    def _silence_buzzer(self) -> None:
+        if self.buzzer_pub is None or BuzzerState is None:
+            return
+        b = BuzzerState()
+        b.freq = 0
+        b.on_time = 0.0
+        b.off_time = 0.0
+        b.repeat = 1
+        try:
+            self.buzzer_pub.publish(b)
+        except Exception:
+            pass
+
+    def get_shows_payload(self) -> dict[str, Any]:
+        with self._lock:
+            active = dict(self._active_show) if self._active_show else None
+            patrol_on = self.patrol_lights_enabled
+        payload = catalog_payload(active_show=active)
+        payload['patrol_lights'] = patrol_on
+        return payload
+
+    def stop_show(self, *, reason: str = 'manual_stop') -> tuple[int, dict[str, Any]]:
+        prev_show: dict[str, Any] | None = None
+        with self._lock:
+            prev_show = dict(self._active_show) if self._active_show else None
+            self._show_seq += 1
+            self._show_stop_event.set()
+            self._active_show = None
+            self._patrol_lights_active = False
+        self._silence_buzzer()
+        self._publish_rgb((0, 0, 0), (0, 0, 0))
+        if prev_show and prev_show.get('dance'):
+            self._publish_drive_zero()
+        if prev_show is not None:
+            self._log_event_safe(
+                'show_end',
+                detail={
+                    'show': prev_show.get('name'),
+                    'dance': bool(prev_show.get('dance')),
+                    'reason': reason,
+                },
+            )
+        return 200, {'ok': True, 'stopped': prev_show is not None, 'message': 'Show stopped'}
+
+    def start_show(
+        self,
+        show_name: str,
+        *,
+        role: str,
+        dance: bool = False,
+        tune: bool | None = None,
+        tune_name: str | None = None,
+        quiet_override: bool = False,
+        unplugged_confirmed: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            nav_busy = (
+                self.nav_state in ('navigating', 'recovering')
+                or self.exploring
+                or self.localizing
+            )
+            joystick_active = self._joystick_session_active
+            batt_pct = self.battery_pct if (
+                self.battery_mv is not None
+                and self.battery_updated_at > 0.0
+                and (now - self.battery_updated_at) <= self.battery_stale_sec
+            ) else None
+            scan_fresh = self._latest_scan is not None and (now - self._latest_scan_at) <= SCAN_STALE_SEC
+            sectors = self._current_scan_sectors_locked() if scan_fresh else None
+            charger_block = (
+                self._check_drive_charger_guard(unplugged_confirmed=unplugged_confirmed)
+                if dance
+                else None
+            )
+
+        decision = evaluate_show_start(
+            show_name,
+            role=role,
+            dance=dance,
+            tune=tune,
+            tune_name=tune_name,
+            quiet_override=quiet_override,
+            nav_busy=nav_busy,
+            joystick_active=joystick_active,
+            charger_block=charger_block,
+            battery_pct=batt_pct,
+            sector_mins=sectors,
+            scan_fresh=scan_fresh,
+        )
+        if not decision.allowed or decision.show is None:
+            return decision.status_code, decision.payload
+
+        # Stop any currently running show cleanly before starting the new one
+        self.stop_show(reason='replaced')
+
+        stop_ev = threading.Event()
+        with self._lock:
+            self._show_seq += 1
+            seq = self._show_seq
+            self._show_stop_event = stop_ev
+            self._active_show = {
+                'name': decision.show.name,
+                'title': decision.show.title,
+                'dance': decision.dance,
+                'tune': decision.tune_enabled,
+                'tune_name': decision.tune_name,
+                'started_at': time.time(),
+            }
+        self._log_event_safe(
+            'show_start',
+            detail={
+                'show': decision.show.name,
+                'dance': decision.dance,
+                'tune': decision.tune_enabled,
+                'tune_name': decision.tune_name,
+                'role': role,
+            },
+        )
+        th = threading.Thread(
+            target=self._run_show_thread,
+            args=(seq, stop_ev, decision.show.name, decision.dance, decision.tune_enabled, decision.tune_name, decision.show.duration_sec),
+            daemon=True,
+        )
+        self._show_thread = th
+        th.start()
+        return decision.status_code, decision.payload
+
+    def _run_show_thread(
+        self,
+        seq: int,
+        stop_ev: threading.Event,
+        name: str,
+        dance: bool,
+        tune_enabled: bool,
+        tune_name: str | None,
+        duration_sec: float,
+    ) -> None:
+        try:
+            def _safe_dance_twist(ang_z: float) -> None:
+                if not dance or stop_ev.is_set():
+                    return
+                with self._lock:
+                    sectors = self._current_scan_sectors_locked()
+                    if any(
+                        sectors.get(k) is not None and sectors[k] < DANCE_MIN_CLEARANCE_M  # type: ignore[operator]
+                        for k in ('front', 'left', 'right', 'rear')
+                    ):
+                        self._publish_drive_zero()
+                        return
+                tw = Twist()
+                tw.angular.z = float(ang_z)
+                self.cmd_vel_pub.publish(tw)
+
+            if tune_enabled and tune_name:
+                # Pair melody notes with show-themed LEDs + optional gentle dance wiggle
+                palette = {
+                    'christmas': [((255, 0, 0), (0, 255, 0)), ((0, 255, 0), (255, 0, 0)), ((255, 180, 0), (255, 180, 0))],
+                    'birthday': [hsv_rgb(i / 6.0) for i in range(6)],
+                    'disco': [((255, 0, 220), (0, 255, 255)), ((0, 255, 100), (255, 180, 0)), ((80, 120, 255), (255, 40, 80))],
+                }
+                def _on_note(idx: int, _freq: int) -> None:
+                    if name == 'christmas':
+                        c1, c2 = palette['christmas'][idx % 3]
+                        self._publish_rgb(c1, c2)
+                    elif name == 'birthday':
+                        self._publish_rgb(hsv_rgb(idx * 0.14), hsv_rgb(idx * 0.14 + 0.5))
+                    elif name == 'disco':
+                        c1, c2 = palette['disco'][idx % 3]
+                        self._publish_rgb(c1, c2)
+                    else:
+                        self._publish_rgb(hsv_rgb(idx * 0.12), hsv_rgb(idx * 0.12 + 0.35))
+                    if dance:
+                        _safe_dance_twist(0.55 if (idx % 2 == 0) else -0.55)
+
+                play_melody_sequence(
+                    tune_name,
+                    beep_fn=self._publish_beep,
+                    silence_fn=self._silence_buzzer,
+                    wait_fn=stop_ev.wait,
+                    on_note_fn=_on_note,
+                )
+                if dance:
+                    self._publish_drive_zero()
+            else:
+                # Pure visual (or non-melody) show loop
+                t0 = time.monotonic()
+                step = 0
+                while not stop_ev.is_set() and (time.monotonic() - t0) < duration_sec:
+                    if name == 'police':
+                        if step % 4 < 2:
+                            self._publish_rgb((255, 0, 0), (0, 0, 0))
+                        else:
+                            self._publish_rgb((0, 0, 0), (0, 40, 255))
+                        if stop_ev.wait(0.14):
+                            break
+                    elif name == 'radar':
+                        with self._lock:
+                            sec = self._current_scan_sectors_locked()
+                        dmin = sec.get('scan_min')
+                        if dmin is not None and dmin < 0.45:
+                            self._publish_rgb((255, 0, 0), (255, 0, 0))
+                        elif dmin is not None and dmin < 0.90:
+                            self._publish_rgb((255, 160, 0), (255, 160, 0))
+                        else:
+                            self._publish_rgb((0, 220, 80), (0, 220, 80))
+                        if stop_ev.wait(0.18):
+                            break
+                    elif name == 'redlight':
+                        phase = int((time.monotonic() - t0) // 4.0) % 3
+                        if phase == 0:
+                            self._publish_rgb((0, 255, 40), (0, 255, 40))
+                        elif phase == 1:
+                            self._publish_rgb((255, 190, 0), (255, 190, 0))
+                        else:
+                            self._publish_rgb((255, 0, 0), (255, 0, 0))
+                        if stop_ev.wait(0.20):
+                            break
+                    elif name == 'breathing':
+                        v = 0.15 + 0.85 * (0.5 + 0.5 * math.sin(step * 0.22))
+                        c = hsv_rgb(0.55 + 0.08 * math.sin(step * 0.05), 0.9, v)
+                        self._publish_rgb(c, c)
+                        if stop_ev.wait(0.10):
+                            break
+                    elif name == 'morse':
+                        # SOS: ... --- ...
+                        pat = (0.15, 0.15, 0.15, 0.40, 0.40, 0.40, 0.15, 0.15, 0.15)
+                        on_t = pat[step % len(pat)]
+                        self._publish_rgb((0, 220, 255), (255, 180, 0))
+                        if stop_ev.wait(on_t):
+                            break
+                        self._publish_rgb((0, 0, 0), (0, 0, 0))
+                        if stop_ev.wait(0.15):
+                            break
+                    elif name == 'fireworks':
+                        c = hsv_rgb((step * 0.27) % 1.0)
+                        self._publish_rgb((255, 255, 255) if step % 3 == 0 else c, c)
+                        if dance:
+                            _safe_dance_twist(0.65 if step % 2 == 0 else -0.65)
+                        if stop_ev.wait(0.22):
+                            break
+                    else:
+                        # christmas / birthday / rainbow / disco (lights-only)
+                        self._publish_rgb(hsv_rgb(step * 0.07), hsv_rgb(step * 0.07 + 0.5))
+                        if dance:
+                            _safe_dance_twist(0.60)
+                        if stop_ev.wait(0.16):
+                            break
+                    step += 1
+        finally:
+            self._silence_buzzer()
+            self._publish_rgb((0, 0, 0), (0, 0, 0))
+            if dance:
+                self._publish_drive_zero()
+            completed_cleanly = False
+            with self._lock:
+                if self._show_seq == seq and self._active_show is not None:
+                    self._active_show = None
+                    completed_cleanly = True
+            if completed_cleanly:
+                self._log_event_safe(
+                    'show_end',
+                    detail={'show': name, 'dance': dance, 'reason': 'completed'},
+                )
+
     def _maintenance_tick(self) -> None:
         self._save_last_pose(force=False)
+        # Optional patrol personality lights (lights-only during nav/roam, off on arrival/dock/low batt)
+        run_patrol_led = False
+        turn_off_patrol_led = False
+        with self._lock:
+            has_manual_show = self._active_show is not None
+            if not has_manual_show:
+                want_patrol = should_run_patrol_lights(
+                    patrol_lights_enabled=self.patrol_lights_enabled,
+                    nav_state=self.nav_state,
+                    exploring=self.exploring,
+                    charging=self.charging,
+                    battery_pct=self.battery_pct,
+                )
+                if want_patrol:
+                    self._patrol_lights_active = True
+                    self._patrol_lights_phase = (self._patrol_lights_phase + 0.12) % 1.0
+                    run_patrol_led = True
+                elif self._patrol_lights_active:
+                    self._patrol_lights_active = False
+                    turn_off_patrol_led = True
+        if run_patrol_led:
+            c1 = hsv_rgb(0.52 + 0.06 * math.sin(self._patrol_lights_phase * math.tau), 0.9, 0.55)
+            c2 = hsv_rgb(0.58 + 0.06 * math.cos(self._patrol_lights_phase * math.tau), 0.9, 0.55)
+            self._publish_rgb(c1, c2)
+        elif turn_off_patrol_led:
+            self._publish_rgb((0, 0, 0), (0, 0, 0))
         departed_room: str | None = None
         arrived_room: str | None = None
         with self._lock:
@@ -1073,6 +1427,8 @@ class TrackMateApiNode(Node):
                 'distance_remaining': round(self.distance_remaining, 2) if self.distance_remaining is not None else None,
                 'recoveries': self.recoveries,
                 'exploring': self.exploring,
+                'active_show': dict(self._active_show) if self._active_show else None,
+                'patrol_lights': self.patrol_lights_enabled,
                 'mood': mood,
                 'status_text': status_text,
                 'map_meta': self.map_meta,
@@ -1391,6 +1747,7 @@ class TrackMateApiNode(Node):
                 goal_room=prev_target,
                 outcome='manual',
             )
+        self.stop_show(reason='estop')
 
         # Also stop frontier_explorer if available
         if self.explore_stop_client.service_is_ready():
@@ -1859,6 +2216,8 @@ class TrackMateApiNode(Node):
                     self._send_json(200, node.get_status_payload())
                 elif path == '/api/rooms':
                     self._send_json(200, node.get_rooms_payload())
+                elif path == '/api/show/list':
+                    self._send_json(200, node.get_shows_payload())
                 elif path == '/api/map.png':
                     if node.map_png:
                         self._send_bytes(200, 'image/png', node.map_png)
@@ -1980,18 +2339,50 @@ class TrackMateApiNode(Node):
                         detail.update(body_data['detail'])
                     node._log_event_safe(note_type, room=note_room, detail=detail)
                     self._send_json(201, {'ok': True, 'type': note_type, 'text': detail['text']})
+                elif path == '/api/show/start':
+                    show_name = str(body_data.get('name') or '').strip().lower()
+                    want_dance = bool(body_data.get('dance') is True)
+                    raw_tune = body_data.get('tune')
+                    want_tune = bool(raw_tune) if isinstance(raw_tune, bool) else None
+                    tune_name = str(body_data.get('tune_name') or '').strip().lower() or None
+                    quiet_override = bool(body_data.get('quiet_override') is True)
+                    code, payload = node.start_show(
+                        show_name,
+                        role=decision.role,
+                        dance=want_dance,
+                        tune=want_tune,
+                        tune_name=tune_name,
+                        quiet_override=quiet_override,
+                        unplugged_confirmed=unplugged_confirmed,
+                    )
+                    self._send_json(code, payload)
+                elif path == '/api/show/stop':
+                    code, payload = node.stop_show(reason='api_stop')
+                    self._send_json(code, payload)
+                elif path == '/api/show/patrol_lights':
+                    if decision.role != 'master':
+                        self._send_json(403, {'ok': False, 'error': 'Forbidden: master token required'})
+                    else:
+                        enabled = bool(body_data.get('enabled') is True)
+                        with node._lock:
+                            node.patrol_lights_enabled = enabled
+                        if not enabled:
+                            node._publish_rgb((0, 0, 0), (0, 0, 0))
+                        self._send_json(200, {'ok': True, 'patrol_lights': enabled})
                 elif path.startswith('/api/show/'):
                     show_name = urllib.parse.unquote(path[len('/api/show/'):]).strip().lower()
-                    if show_name not in SAFE_GUEST_SHOWS:
-                        self._send_json(400, {'ok': False, 'error': f'Unsupported show: {show_name}'})
+                    if show_name in ('off', 'stop'):
+                        code, payload = node.stop_show(reason='api_stop')
+                        self._send_json(code, payload)
                     else:
-                        self._send_json(200, {
-                            'ok': True,
-                            'show': show_name,
-                            'lights_only': True,
-                            'role': decision.role,
-                            'message': f'Accepted lights-only show request: {show_name}',
-                        })
+                        code, payload = node.start_show(
+                            show_name,
+                            role=decision.role,
+                            dance=False,
+                            tune=None,
+                            unplugged_confirmed=unplugged_confirmed,
+                        )
+                        self._send_json(code, payload)
                 else:
                     self._send_json(404, {'ok': False, 'error': f'Not found: {path}'})
 
