@@ -1025,28 +1025,48 @@ class TrackMateApiNode(Node):
         duration_sec: float,
     ) -> None:
         try:
-            def _safe_dance_twist(ang_z: float) -> None:
-                if not dance or stop_ev.is_set():
-                    return
+            def _dance_clearance_ok() -> bool:
                 with self._lock:
                     sectors = self._current_scan_sectors_locked()
-                    if any(
-                        sectors.get(k) is not None and sectors[k] < DANCE_MIN_CLEARANCE_M  # type: ignore[operator]
-                        for k in ('front', 'left', 'right', 'rear')
-                    ):
+                return not any(
+                    sectors.get(k) is not None and sectors[k] < DANCE_MIN_CLEARANCE_M  # type: ignore[operator]
+                    for k in ('front', 'left', 'right', 'rear')
+                )
+
+            def _stream_dance_wait(dur_sec: float, ang_z: float, *, rainbow_chase: bool = False) -> bool:
+                """Stream angular Twist at ~15 Hz for dur_sec; returns True if stopped early."""
+                if not dance:
+                    return stop_ev.wait(dur_sec)
+                t_end = time.monotonic() + max(0.0, float(dur_sec))
+                tick = 0
+                while True:
+                    rem = t_end - time.monotonic()
+                    if rem <= 0.0:
+                        return False
+                    if stop_ev.is_set():
                         self._publish_drive_zero()
-                        return
-                tw = Twist()
-                tw.angular.z = float(ang_z)
-                self.cmd_vel_pub.publish(tw)
+                        return True
+                    if not _dance_clearance_ok():
+                        self._publish_drive_zero()
+                    else:
+                        tw = Twist()
+                        tw.angular.z = float(ang_z)
+                        self.cmd_vel_pub.publish(tw)
+                    if rainbow_chase:
+                        self._publish_rgb(hsv_rgb(tick * 0.04), hsv_rgb(tick * 0.04 + 0.5))
+                    tick += 1
+                    if stop_ev.wait(min(0.065, rem)):
+                        self._publish_drive_zero()
+                        return True
 
             if tune_enabled and tune_name:
-                # Pair melody notes with show-themed LEDs + optional gentle dance wiggle
+                # Pair full-chorus melody notes with themed LEDs + smooth 15 Hz dance wiggle
                 palette = {
                     'christmas': [((255, 0, 0), (0, 255, 0)), ((0, 255, 0), (255, 0, 0)), ((255, 180, 0), (255, 180, 0))],
-                    'birthday': [hsv_rgb(i / 6.0) for i in range(6)],
                     'disco': [((255, 0, 220), (0, 255, 255)), ((0, 255, 100), (255, 180, 0)), ((80, 120, 255), (255, 40, 80))],
                 }
+                note_wz = [0.75]
+
                 def _on_note(idx: int, _freq: int) -> None:
                     if name == 'christmas':
                         c1, c2 = palette['christmas'][idx % 3]
@@ -1058,16 +1078,19 @@ class TrackMateApiNode(Node):
                         self._publish_rgb(c1, c2)
                     else:
                         self._publish_rgb(hsv_rgb(idx * 0.12), hsv_rgb(idx * 0.12 + 0.35))
-                    if dance:
-                        _safe_dance_twist(0.55 if (idx % 2 == 0) else -0.55)
+                    # Flip rhythm wiggle direction every 2 notes so each sway is clearly visible
+                    note_wz[0] = 0.75 if ((idx // 2) % 2 == 0) else -0.75
 
-                play_melody_sequence(
+                completed_tune = play_melody_sequence(
                     tune_name,
                     beep_fn=self._publish_beep,
                     silence_fn=self._silence_buzzer,
-                    wait_fn=stop_ev.wait,
+                    wait_fn=lambda sec: _stream_dance_wait(sec, note_wz[0]),
                     on_note_fn=_on_note,
                 )
+                if dance and completed_tune and not stop_ev.is_set():
+                    # LiDAR-guarded 360-deg rainbow spin finale
+                    _stream_dance_wait(5.5, 0.85, rainbow_chase=True)
                 if dance:
                     self._publish_drive_zero()
             else:
@@ -1123,16 +1146,12 @@ class TrackMateApiNode(Node):
                     elif name == 'fireworks':
                         c = hsv_rgb((step * 0.27) % 1.0)
                         self._publish_rgb((255, 255, 255) if step % 3 == 0 else c, c)
-                        if dance:
-                            _safe_dance_twist(0.65 if step % 2 == 0 else -0.65)
-                        if stop_ev.wait(0.22):
+                        if _stream_dance_wait(0.32, 0.80 if (step // 2) % 2 == 0 else -0.80):
                             break
                     else:
-                        # christmas / birthday / rainbow / disco (lights-only)
+                        # christmas / birthday / rainbow / disco (lights-only or tune=false dance)
                         self._publish_rgb(hsv_rgb(step * 0.07), hsv_rgb(step * 0.07 + 0.5))
-                        if dance:
-                            _safe_dance_twist(0.60)
-                        if stop_ev.wait(0.16):
+                        if _stream_dance_wait(0.22, 0.80):
                             break
                     step += 1
         finally:
