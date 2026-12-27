@@ -25,7 +25,7 @@ controller_server:
     FollowPath:
       plugin: "dwb_core::DWBLocalPlanner"
       debug_trajectory_details: False
-      min_vel_x: -0.20
+      min_vel_x: 0.0
       min_vel_y: 0.0
       max_vel_x: 0.35
       max_vel_y: 0.0

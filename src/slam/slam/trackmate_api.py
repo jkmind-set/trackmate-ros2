@@ -74,6 +74,12 @@ try:
         SCAN_STALE_SEC,
         compute_sector_clearances,
     )
+    from slam.rumi_room_nav_guard import (
+        RoomTarget,
+        SafetySnapshot,
+        load_doorways_config,
+        plan_room_transit_waypoints,
+    )
     from slam.system_metrics import read_system_metrics
     from slam.scan_match_guard import (
         DEFAULT_FULL_HOUSE_MIN_MARGIN,
@@ -102,6 +108,12 @@ except ImportError:  # pragma: no cover
         ManualDriveGuard,
         SCAN_STALE_SEC,
         compute_sector_clearances,
+    )
+    from rumi_room_nav_guard import (  # type: ignore
+        RoomTarget,
+        SafetySnapshot,
+        load_doorways_config,
+        plan_room_transit_waypoints,
     )
     from system_metrics import read_system_metrics  # type: ignore
     from scan_match_guard import (  # type: ignore
@@ -328,10 +340,13 @@ class TrackMateApiNode(Node):
 
         self._lock = threading.RLock()
 
-        # Load rooms and pre-render map PNG once at startup
+        # Load rooms, doorways, and pre-render map PNG once at startup
         self.frame_id = 'map'
         self.rooms: dict[str, dict[str, Any]] = {}
         self.aliases: dict[str, str] = {}
+        self.doorways: list[Any] = []
+        self._nav_waypoints: list[Any] = []
+        self._nav_wp_idx: int = 0
         self._load_rooms()
 
         self.map_png: bytes | None = None
@@ -439,6 +454,7 @@ class TrackMateApiNode(Node):
             self.frame_id = str(data.get('frame_id', 'map'))
             self.rooms = dict(data.get('rooms', {}))
             self.aliases = dict(data.get('aliases', {}))
+            self.doorways = load_doorways_config(self.rooms_yaml)
         except Exception as exc:
             self.get_logger().error(f'Failed to load rooms YAML: {exc}')
 
@@ -966,21 +982,26 @@ class TrackMateApiNode(Node):
                 return 503, {'ok': False, 'error': 'Nav2 /navigate_to_pose is not active (launch house_nav.launch.py)'}
 
         target = self.rooms[key]
-        goal = NavigateToPose.Goal()
-        pose = PoseStamped()
-        pose.header.frame_id = self.frame_id
-        pose.header.stamp = self.get_clock().now().to_msg()
-        pose.pose.position.x = float(target['x'])
-        pose.pose.position.y = float(target['y'])
-        pose.pose.position.z = 0.0
-        yaw = float(target.get('yaw', 0.0))
-        pose.pose.orientation.z = math.sin(yaw * 0.5)
-        pose.pose.orientation.w = math.cos(yaw * 0.5)
-        goal.pose = pose
+        room_target = RoomTarget(
+            name=key,
+            x=float(target['x']),
+            y=float(target['y']),
+            yaw=float(target.get('yaw', 0.0)),
+            frame_id=self.frame_id,
+        )
 
         with self._lock:
+            cur_room = self._nearest_room_locked()[0] if self.pose_known else None
+            safety = SafetySnapshot(
+                pose_x=self.pose_x if self.pose_known else None,
+                pose_y=self.pose_y if self.pose_known else None,
+                current_room=cur_room,
+            )
+            waypoints = plan_room_transit_waypoints(room_target, safety, self.doorways)
             self._nav_seq += 1
             seq = self._nav_seq
+            self._nav_waypoints = list(waypoints)
+            self._nav_wp_idx = 0
             self._estop_cancel.set()  # stop any active E-STOP zero-burst
             # Cancel existing goal cleanly if one is active
             if self._active_goal_handle is not None:
@@ -996,13 +1017,43 @@ class TrackMateApiNode(Node):
             self.recoveries = 0
             self._state_changed_at = time.monotonic()
 
+        self._dispatch_nav_waypoint(waypoints[0], key, seq, 0, len(waypoints))
+        self.get_logger().info(
+            f"HTTP API: Sending TrackMate to '{key}' via {len(waypoints)} waypoint(s) [seq={seq}]"
+        )
+        return 202, {
+            'ok': True,
+            'room': key,
+            'waypoints': len(waypoints),
+            'message': f"Heading to {key.replace('_', ' ').title()}",
+        }
+
+    def _dispatch_nav_waypoint(
+        self, wp: Any, room_key: str, seq: int, idx: int, total: int
+    ) -> None:
+        goal = NavigateToPose.Goal()
+        pose = PoseStamped()
+        pose.header.frame_id = wp.frame_id or self.frame_id
+        pose.header.stamp = self.get_clock().now().to_msg()
+        pose.pose.position.x = float(wp.x)
+        pose.pose.position.y = float(wp.y)
+        pose.pose.position.z = 0.0
+        yaw = float(wp.yaw)
+        pose.pose.orientation.z = math.sin(yaw * 0.5)
+        pose.pose.orientation.w = math.cos(yaw * 0.5)
+        goal.pose = pose
+
         send_future = self.nav_client.send_goal_async(
             goal,
             feedback_callback=lambda fb, s=seq: self._nav_feedback_cb(fb, s),
         )
-        send_future.add_done_callback(lambda fut, r=key, s=seq: self._nav_goal_response_cb(fut, r, s))
-        self.get_logger().info(f"HTTP API: Sending TrackMate to '{key}' ({target['x']:.2f}, {target['y']:.2f}) [seq={seq}]")
-        return 202, {'ok': True, 'room': key, 'message': f"Heading to {key.replace('_', ' ').title()}"}
+        send_future.add_done_callback(
+            lambda fut, r=room_key, s=seq: self._nav_goal_response_cb(fut, r, s)
+        )
+        self.get_logger().info(
+            f"Nav waypoint {idx + 1}/{total} '{wp.name}' ({wp.x:.2f}, {wp.y:.2f}, "
+            f"yaw={math.degrees(yaw):.0f}deg) for '{room_key}' [seq={seq}]"
+        )
 
     def _nav_goal_response_cb(self, future: Any, room_key: str, seq: int) -> None:
         try:
@@ -1061,20 +1112,35 @@ class TrackMateApiNode(Node):
         except Exception:
             status = GoalStatus.STATUS_UNKNOWN
 
+        next_wp = None
+        next_idx = 0
+        total_wps = 0
         with self._lock:
             if seq != self._nav_seq:
                 return
             self._active_goal_handle = None
             self._state_changed_at = time.monotonic()
             if status == GoalStatus.STATUS_SUCCEEDED:
-                self.nav_state = 'arrived'
-                self.distance_remaining = 0.0
-                self.get_logger().info(f"Arrived at '{room_key}'")
+                if self._nav_wp_idx + 1 < len(self._nav_waypoints):
+                    self._nav_wp_idx += 1
+                    next_idx = self._nav_wp_idx
+                    total_wps = len(self._nav_waypoints)
+                    next_wp = self._nav_waypoints[next_idx]
+                else:
+                    self._nav_waypoints = []
+                    self.nav_state = 'arrived'
+                    self.distance_remaining = 0.0
+                    self.get_logger().info(f"Arrived at '{room_key}'")
             elif status == GoalStatus.STATUS_CANCELED:
+                self._nav_waypoints = []
                 self.nav_state = 'stopped'
             else:
+                self._nav_waypoints = []
                 self.nav_state = 'failed'
                 self.get_logger().warn(f"Navigation to '{room_key}' ended with status={status}")
+
+        if next_wp is not None:
+            self._dispatch_nav_waypoint(next_wp, room_key, seq, next_idx, total_wps)
 
     def emergency_stop(self) -> tuple[int, dict[str, Any]]:
         self.get_logger().warn('HTTP API: E-STOP triggered!')

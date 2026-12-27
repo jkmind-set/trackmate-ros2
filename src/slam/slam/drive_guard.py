@@ -11,10 +11,13 @@ import math
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
-MAX_LINEAR_X = 0.15        # m/s (matches rumi_cmd_vel_guard)
-MAX_ANGULAR_Z = 0.40       # rad/s (matches rumi_cmd_vel_guard)
+MAX_LINEAR_X = 0.30        # m/s (Normal 100% cap; Slow 50% = 0.15 m/s)
+MAX_ANGULAR_Z = 0.80       # rad/s (Normal 100% cap; Slow 50% = 0.40 rad/s)
 DEADMAN_TIMEOUT_SEC = 0.5  # zero velocity if no fresh POST arrives within 0.5 s
-MIN_CLEARANCE_M = 0.28     # halt forward/back if obstacle < 0.28 m
+MIN_CLEARANCE_LOW_M = 0.28   # halt clearance at <= 0.15 m/s
+MIN_CLEARANCE_HIGH_M = 0.45  # halt clearance scaled up to 0.45 m at 0.30 m/s
+CLEARANCE_LOW_SPEED = 0.15   # m/s where scaling begins
+MIN_CLEARANCE_M = MIN_CLEARANCE_LOW_M  # backwards-compatible alias
 SCAN_STALE_SEC = 2.0       # fail-closed for linear motion if LiDAR scan is stale
 SECTOR_HALF_ANGLE_RAD = math.radians(25.0)
 ZERO_EPS = 1e-4
@@ -22,6 +25,22 @@ ZERO_EPS = 1e-4
 
 def clamp(value: float, limit: float) -> float:
     return max(-limit, min(limit, value))
+
+
+def required_clearance_m(
+    abs_linear_x: float,
+    *,
+    low_m: float = MIN_CLEARANCE_LOW_M,
+    high_m: float = MIN_CLEARANCE_HIGH_M,
+    low_speed: float = CLEARANCE_LOW_SPEED,
+    high_speed: float = MAX_LINEAR_X,
+) -> float:
+    """Speed-scaled LiDAR halt distance: 0.28 m at <=0.15 m/s, linearly up to 0.45 m at 0.30 m/s."""
+    spd = abs(float(abs_linear_x))
+    if spd <= low_speed or high_speed <= low_speed:
+        return low_m
+    frac = min(1.0, (spd - low_speed) / (high_speed - low_speed))
+    return round(low_m + frac * (high_m - low_m), 4)
 
 
 def compute_sector_clearances(
@@ -161,7 +180,13 @@ class ManualDriveGuard:
                 should_zero=was_active,
             )
 
-        # 5. LiDAR obstacle clearance guard (linear motion only; turning in place allowed)
+        # 5. Speed-scaled LiDAR obstacle clearance guard (linear motion only; turning in place allowed)
+        req_clear = required_clearance_m(
+            abs(lin),
+            low_m=self.min_clearance_m,
+            high_m=max(self.min_clearance_m, MIN_CLEARANCE_HIGH_M),
+            high_speed=self.max_linear_x,
+        )
         if lin > ZERO_EPS:
             if not scan_fresh:
                 self.active = False
@@ -179,7 +204,7 @@ class ManualDriveGuard:
                     },
                     should_zero=True,
                 )
-            if front_clearance_m is not None and front_clearance_m < self.min_clearance_m:
+            if front_clearance_m is not None and front_clearance_m < req_clear:
                 self.active = False
                 self.last_cmd_at = 0.0
                 return DriveDecision(
@@ -192,7 +217,8 @@ class ManualDriveGuard:
                         'blocked_reason': 'obstacle_front',
                         'obstacle_halted': True,
                         'clearance_m': round(front_clearance_m, 3),
-                        'error': f'Obstacle ahead ({front_clearance_m:.2f} m < {self.min_clearance_m:.2f} m) — halted.',
+                        'required_clearance_m': round(req_clear, 3),
+                        'error': f'Obstacle ahead ({front_clearance_m:.2f} m < {req_clear:.2f} m) — halted.',
                     },
                     should_zero=True,
                 )
@@ -213,7 +239,7 @@ class ManualDriveGuard:
                     },
                     should_zero=True,
                 )
-            if rear_clearance_m is not None and rear_clearance_m < self.min_clearance_m:
+            if rear_clearance_m is not None and rear_clearance_m < req_clear:
                 self.active = False
                 self.last_cmd_at = 0.0
                 return DriveDecision(
@@ -226,7 +252,8 @@ class ManualDriveGuard:
                         'blocked_reason': 'obstacle_rear',
                         'obstacle_halted': True,
                         'clearance_m': round(rear_clearance_m, 3),
-                        'error': f'Obstacle behind ({rear_clearance_m:.2f} m < {self.min_clearance_m:.2f} m) — halted.',
+                        'required_clearance_m': round(req_clear, 3),
+                        'error': f'Obstacle behind ({rear_clearance_m:.2f} m < {req_clear:.2f} m) — halted.',
                     },
                     should_zero=True,
                 )

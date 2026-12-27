@@ -1,25 +1,38 @@
 """Unit tests for manual joystick drive guard & auth integration."""
 
+from pathlib import Path
 import math
+import yaml
 
 from slam.api_auth import ApiAuthPolicy
 from slam.drive_guard import (
     DEADMAN_TIMEOUT_SEC,
     MAX_ANGULAR_Z,
     MAX_LINEAR_X,
+    MIN_CLEARANCE_HIGH_M,
+    MIN_CLEARANCE_LOW_M,
     MIN_CLEARANCE_M,
     ManualDriveGuard,
     compute_sector_clearances,
+    required_clearance_m,
+)
+from slam.rumi_room_nav_guard import (
+    RoomTarget,
+    SafetySnapshot,
+    load_doorways_config,
+    plan_room_transit_waypoints,
 )
 
 
 def test_velocity_caps_clamped_server_side_and_nan_rejected():
+    assert MAX_LINEAR_X == 0.30
+    assert MAX_ANGULAR_Z == 0.80
     guard = ManualDriveGuard()
     dec = guard.evaluate_command(9.9, -9.9, now=10.0, front_clearance_m=1.5, rear_clearance_m=1.5)
     assert dec.allowed
     assert dec.status_code == 200
-    assert dec.linear_x == MAX_LINEAR_X
-    assert dec.angular_z == -MAX_ANGULAR_Z
+    assert dec.linear_x == 0.30
+    assert dec.angular_z == -0.80
     assert dec.payload['clamped'] is True
 
     dec_neg = guard.evaluate_command(-5.0, 5.0, now=10.1, front_clearance_m=1.5, rear_clearance_m=1.5)
@@ -130,3 +143,46 @@ def test_deadman_expiry_and_explicit_stop():
     assert stop_dec.allowed and stop_dec.should_zero
     assert stop_dec.linear_x == 0.0 and stop_dec.angular_z == 0.0
     assert not guard.active
+
+
+def test_speed_scaled_lidar_halt_thresholds():
+    assert required_clearance_m(0.05) == MIN_CLEARANCE_LOW_M == 0.28
+    assert required_clearance_m(0.15) == 0.28
+    assert abs(required_clearance_m(0.225) - 0.365) < 1e-4
+    assert required_clearance_m(0.30) == MIN_CLEARANCE_HIGH_M == 0.45
+
+    guard = ManualDriveGuard()
+    # At 0.15 m/s, 0.35 m clearance is ALLOWED (>= 0.28 m)
+    slow_ok = guard.evaluate_command(0.15, 0.0, now=50.0, front_clearance_m=0.35, rear_clearance_m=1.5)
+    assert slow_ok.allowed
+
+    # At 0.30 m/s, 0.35 m clearance is HALTED (< 0.45 m)
+    fast_halt = guard.evaluate_command(0.30, 0.0, now=50.1, front_clearance_m=0.35, rear_clearance_m=1.5)
+    assert not fast_halt.allowed
+    assert fast_halt.status_code == 409
+    assert fast_halt.payload['blocked_reason'] == 'obstacle_front'
+    assert fast_halt.payload['required_clearance_m'] == 0.45
+    assert fast_halt.should_zero is True
+
+    # At 0.30 m/s, 0.50 m clearance is ALLOWED (>= 0.45 m)
+    fast_ok = guard.evaluate_command(0.30, 0.0, now=50.2, front_clearance_m=0.50, rear_clearance_m=1.5)
+    assert fast_ok.allowed
+
+
+def test_dwb_min_vel_x_zero_backup_intact_and_study_door_waypoints():
+    slam_root = Path(__file__).resolve().parents[1]
+    dwb = yaml.safe_load((slam_root / 'config' / 'explore_dwb_params.yaml').read_text(encoding='utf-8'))
+    assert dwb['controller_server']['ros__parameters']['FollowPath']['min_vel_x'] == 0.0
+
+    nav2 = yaml.safe_load((slam_root / 'config' / 'explore_nav2_params.yaml').read_text(encoding='utf-8'))
+    assert 'backup' in nav2['behavior_server']['ros__parameters']['behavior_plugins']
+
+    doorways = load_doorways_config(str(slam_root / 'maps' / 'house_rooms.yaml'))
+    assert len(doorways) >= 1
+    wps = plan_room_transit_waypoints(
+        RoomTarget(name='study', x=2.0, y=0.6, yaw=0.0, frame_id='map'),
+        SafetySnapshot(pose_x=0.29, pose_y=-1.58, current_room='hall'),
+        doorways,
+    )
+    assert len(wps) == 3
+    assert wps[-1].name == 'study'
