@@ -941,6 +941,7 @@ class TrackMateApiNode(Node):
         tune: bool | None = None,
         tune_name: str | None = None,
         quiet_override: bool = False,
+        source: str = 'api',
         unplugged_confirmed: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         now = time.monotonic()
@@ -971,6 +972,7 @@ class TrackMateApiNode(Node):
             tune=tune,
             tune_name=tune_name,
             quiet_override=quiet_override,
+            source=source,
             nav_busy=nav_busy,
             joystick_active=joystick_active,
             charger_block=charger_block,
@@ -995,6 +997,7 @@ class TrackMateApiNode(Node):
                 'dance': decision.dance,
                 'tune': decision.tune_enabled,
                 'tune_name': decision.tune_name,
+                'quiet_hours_overridden': decision.quiet_hours_overridden,
                 'started_at': time.time(),
             }
         self._log_event_safe(
@@ -1004,7 +1007,9 @@ class TrackMateApiNode(Node):
                 'dance': decision.dance,
                 'tune': decision.tune_enabled,
                 'tune_name': decision.tune_name,
+                'quiet_hours_overridden': decision.quiet_hours_overridden,
                 'role': role,
+                'source': source,
             },
         )
         th = threading.Thread(
@@ -2366,7 +2371,11 @@ class TrackMateApiNode(Node):
                     raw_tune = body_data.get('tune')
                     want_tune = bool(raw_tune) if isinstance(raw_tune, bool) else None
                     tune_name = str(body_data.get('tune_name') or '').strip().lower() or None
-                    quiet_override = bool(body_data.get('quiet_override') is True)
+                    quiet_override = bool(
+                        body_data.get('quiet_override') is True
+                        or body_data.get('override_quiet_hours') is True
+                    )
+                    source = str(body_data.get('source') or 'api').strip().lower()
                     code, payload = node.start_show(
                         show_name,
                         role=decision.role,
@@ -2374,6 +2383,7 @@ class TrackMateApiNode(Node):
                         tune=want_tune,
                         tune_name=tune_name,
                         quiet_override=quiet_override,
+                        source=source,
                         unplugged_confirmed=unplugged_confirmed,
                     )
                     self._send_json(code, payload)

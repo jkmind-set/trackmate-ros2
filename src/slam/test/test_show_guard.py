@@ -177,23 +177,65 @@ def test_public_domain_tunes_timing_instant_stop_and_quiet_hours():
     assert len(beeps2) == 2
     assert silenced2 == [True]
 
-    # Quiet hours 22:00-07:00 SGT blocks tune for guest & default master, allows lights, allows master override
+    # Quiet hours 22:00-07:00 SGT blocks tune for guest, auto/patrol, and default master;
+    # deliberate master override plays with explicit quiet-hours notice.
     assert is_quiet_hours(_nighttime_sgt()) is True
     assert is_quiet_hours(datetime(2026, 12, 27, 6, 59, tzinfo=SGT_TZ)) is True
     assert is_quiet_hours(datetime(2026, 12, 27, 7, 0, tzinfo=SGT_TZ)) is False
     assert is_quiet_hours(_daytime_sgt()) is False
 
-    q_guest = evaluate_show_start('christmas', role='guest', tune=True, now_dt=_nighttime_sgt())
+    # Guest muted even if quiet_override=True is sent
+    q_guest = evaluate_show_start(
+        'christmas', role='guest', tune=True, quiet_override=True, source='app', now_dt=_nighttime_sgt()
+    )
     assert q_guest.allowed is True
     assert q_guest.tune_enabled is False
     assert q_guest.tune_blocked_reason == 'quiet_hours'
+    assert q_guest.quiet_hours_overridden is False
+    assert q_guest.payload['quiet_hours'] is True
+    assert q_guest.payload['quiet_hours_overridden'] is False
 
+    # Voice / default master without explicit override remains muted
+    q_default = evaluate_show_start(
+        'christmas', role='master', tune=True, quiet_override=False, source='voice', now_dt=_nighttime_sgt()
+    )
+    assert q_default.allowed is True
+    assert q_default.tune_enabled is False
+    assert q_default.tune_blocked_reason == 'quiet_hours'
+    assert q_default.quiet_hours_overridden is False
+
+    # Auto / patrol sources remain muted even with master + quiet_override=True
+    for src in ('auto', 'patrol'):
+        q_auto = evaluate_show_start(
+            'christmas', role='master', tune=True, quiet_override=True, source=src, now_dt=_nighttime_sgt()
+        )
+        assert q_auto.allowed is True
+        assert q_auto.tune_enabled is False
+        assert q_auto.tune_blocked_reason == 'quiet_hours'
+        assert q_auto.quiet_hours_overridden is False
+
+    # Deliberate master app override plays tune with clear notice
     q_override = evaluate_show_start(
-        'christmas', role='master', tune=True, quiet_override=True, now_dt=_nighttime_sgt()
+        'christmas', role='master', tune=True, quiet_override=True, source='app', now_dt=_nighttime_sgt()
     )
     assert q_override.allowed is True
     assert q_override.tune_enabled is True
     assert q_override.tune_name == 'jingle_bells'
+    assert q_override.quiet_hours_overridden is True
+    assert q_override.payload['quiet_hours'] is True
+    assert q_override.payload['quiet_hours_overridden'] is True
+    assert 'despite quiet hours' in q_override.payload['message']
+
+    # Daytime behavior unchanged
+    d_day = evaluate_show_start(
+        'christmas', role='master', tune=True, quiet_override=True, source='app', now_dt=_daytime_sgt()
+    )
+    assert d_day.allowed is True
+    assert d_day.tune_enabled is True
+    assert d_day.quiet_hours_overridden is False
+    assert d_day.payload['quiet_hours'] is False
+    assert d_day.payload['quiet_hours_overridden'] is False
+    assert 'quiet hours' not in d_day.payload['message'].lower()
 
 
 def test_patrol_lights_and_catalog_payload():

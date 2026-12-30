@@ -191,6 +191,7 @@ class ShowStartDecision:
     tune_enabled: bool = False
     tune_name: Optional[str] = None
     tune_blocked_reason: Optional[str] = None
+    quiet_hours_overridden: bool = False
     payload: dict[str, Any] = None  # type: ignore[assignment]
 
 
@@ -202,6 +203,7 @@ def evaluate_show_start(
     tune: Optional[bool] = None,
     tune_name: Optional[str] = None,
     quiet_override: bool = False,
+    source: str = 'api',
     nav_busy: bool = False,
     joystick_active: bool = False,
     charger_block: Optional[tuple[int, dict[str, Any]]] = None,
@@ -327,17 +329,28 @@ def evaluate_show_start(
     want_tune = (spec.default_tune is not None) if tune is None else bool(tune)
     effective_tune = want_tune and (resolved_tune_name is not None)
     tune_blocked_reason: Optional[str] = None
+    in_quiet = is_quiet_hours(now_dt)
+    quiet_hours_overridden = False
+    norm_source = (source or 'api').strip().lower()
 
-    if effective_tune and is_quiet_hours(now_dt):
-        if not (role == 'master' and quiet_override):
+    if effective_tune and in_quiet:
+        if role == 'master' and bool(quiet_override) and norm_source not in ('patrol', 'auto'):
+            quiet_hours_overridden = True
+        else:
             effective_tune = False
             tune_blocked_reason = 'quiet_hours'
 
+    tune_label = TUNE_TITLES.get(resolved_tune_name, resolved_tune_name) if resolved_tune_name else ''
     msg = f'Started {spec.title}'
-    if want_dance:
+    if quiet_hours_overridden:
+        if want_dance and resolved_tune_name:
+            msg += f' (dance + {tune_label} — playing despite quiet hours 22:00–07:00 SGT)'
+        else:
+            msg += f' ({tune_label} — playing despite quiet hours 22:00–07:00 SGT)'
+    elif want_dance:
         msg += ' (dance)'
     elif effective_tune and resolved_tune_name:
-        msg += f' ({TUNE_TITLES.get(resolved_tune_name, resolved_tune_name)})'
+        msg += f' ({tune_label})'
     elif tune_blocked_reason == 'quiet_hours':
         msg += ' (lights only — quiet hours 22:00–07:00 SGT)'
     else:
@@ -351,6 +364,7 @@ def evaluate_show_start(
         tune_enabled=effective_tune,
         tune_name=resolved_tune_name if effective_tune else None,
         tune_blocked_reason=tune_blocked_reason,
+        quiet_hours_overridden=quiet_hours_overridden,
         payload={
             'ok': True,
             'show': spec.name,
@@ -360,6 +374,8 @@ def evaluate_show_start(
             'tune': effective_tune,
             'tune_name': resolved_tune_name if effective_tune else None,
             'tune_blocked_reason': tune_blocked_reason,
+            'quiet_hours': in_quiet,
+            'quiet_hours_overridden': quiet_hours_overridden,
             'role': role,
             'message': msg,
         },
