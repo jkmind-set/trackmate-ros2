@@ -1,0 +1,5 @@
+# OPTIONAL Jetson-only (ROS 2 Jazzy) MoveIt 2 kinematics stub
+arm:
+  kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin
+  kinematics_solver_search_resolution: 0.005
+  kinematics_solver_timeout: 0.05

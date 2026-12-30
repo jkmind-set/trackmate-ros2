@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>trackmate_arm_mock</name>
+  <version>0.1.0</version>
+  <description>Safety-lease-gated mock DOFBOT SE arm trajectory executor and parameterized chess workspace reach/orientation/collision checker.</description>
+  <maintainer email="jkmind-set@users.noreply.github.com">TrackMate Maintainers</maintainer>
+  <license>GPL-3.0-only</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>trackmate_safety</exec_depend>
+  <exec_depend>trackmate_safety_msgs</exec_depend>
+
+  <test_depend>pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OPTIONAL Jetson-only (ROS 2 Jazzy) MoveIt 2 SRDF for TrackMate + Yahboom DOFBOT SE.
+  Named state `stow` matches Safety Veto v2.3 stow_pose [0,0,0,0,0,0] within 0.08 rad.
+  TODO/APPROX: Verify home and ready_chess poses on physical arm arrival.
+-->
+<robot name="trackmate_dofbot_se">
+
+  <group name="arm">
+    <chain base_link="arm_base_link" tip_link="gripper_tcp_link"/>
+    <joint name="arm_joint1"/>
+    <joint name="arm_joint2"/>
+    <joint name="arm_joint3"/>
+    <joint name="arm_joint4"/>
+    <joint name="arm_joint5"/>
+    <joint name="arm_joint6"/>
+  </group>
+
+  <group name="gripper">
+    <joint name="gripper_joint"/>
+  </group>
+
+  <end_effector name="gripper_ee" parent_link="arm_link6" group="gripper" parent_group="arm"/>
+
+  <!-- Exact match to Safety Veto v2.3 stow_pose (tol 0.08 rad) -->
+  <group_state name="stow" group="arm">
+    <joint name="arm_joint1" value="0.0"/>
+    <joint name="arm_joint2" value="0.0"/>
+    <joint name="arm_joint3" value="0.0"/>
+    <joint name="arm_joint4" value="0.0"/>
+    <joint name="arm_joint5" value="0.0"/>
+    <joint name="arm_joint6" value="0.0"/>
+  </group_state>
+
+  <!-- TODO/APPROX: calibrate on arrival -->
+  <group_state name="home" group="arm">
+    <joint name="arm_joint1" value="0.0"/>
+    <joint name="arm_joint2" value="0.35"/>
+    <joint name="arm_joint3" value="-0.70"/>
+    <joint name="arm_joint4" value="-0.35"/>
+    <joint name="arm_joint5" value="0.0"/>
+    <joint name="arm_joint6" value="0.0"/>
+  </group_state>
+
+  <!-- TODO/APPROX: calibrate for physical chess board play -->
+  <group_state name="ready_chess" group="arm">
+    <joint name="arm_joint1" value="0.0"/>
+    <joint name="arm_joint2" value="0.50"/>
+    <joint name="arm_joint3" value="-0.90"/>
+    <joint name="arm_joint4" value="-0.50"/>
+    <joint name="arm_joint5" value="0.0"/>
+    <joint name="arm_joint6" value="0.0"/>
+  </group_state>
+
+  <!-- Disable collisions for adjacent links and rigid mounts -->
+  <disable_collisions link1="chassis_link" link2="left_track_link" reason="Adjacent"/>
+  <disable_collisions link1="chassis_link" link2="right_track_link" reason="Adjacent"/>
+  <disable_collisions link1="chassis_link" link2="top_deck_link" reason="Adjacent"/>
+  <disable_collisions link1="top_deck_link" link2="lidar_tower_link" reason="Adjacent"/>
+  <disable_collisions link1="top_deck_link" link2="low_tandem_plate_link" reason="Adjacent"/>
+  <disable_collisions link1="low_tandem_plate_link" link2="pi5_stm32_envelope_link" reason="Adjacent"/>
+  <disable_collisions link1="low_tandem_plate_link" link2="jetson_orin_envelope_link" reason="Adjacent"/>
+  <disable_collisions link1="low_tandem_plate_link" link2="arm_mount_plate_link" reason="Adjacent"/>
+  <disable_collisions link1="arm_mount_plate_link" link2="arm_base_link" reason="Adjacent"/>
+  <disable_collisions link1="arm_base_link" link2="arm_link1" reason="Adjacent"/>
+  <disable_collisions link1="arm_link1" link2="arm_link2" reason="Adjacent"/>
+  <disable_collisions link1="arm_link2" link2="arm_link3" reason="Adjacent"/>
+  <disable_collisions link1="arm_link3" link2="arm_link4" reason="Adjacent"/>
+  <disable_collisions link1="arm_link4" link2="arm_link5" reason="Adjacent"/>
+  <disable_collisions link1="arm_link5" link2="arm_link6" reason="Adjacent"/>
+  <disable_collisions link1="arm_link6" link2="gripper_base_link" reason="Adjacent"/>
+  <disable_collisions link1="gripper_base_link" link2="gripper_left_finger_link" reason="Adjacent"/>
+  <disable_collisions link1="gripper_base_link" link2="gripper_right_finger_link" reason="Adjacent"/>
+  <disable_collisions link1="gripper_base_link" link2="aurora_eye_in_hand_link" reason="Adjacent"/>
+  <disable_collisions link1="gripper_left_finger_link" link2="gripper_right_finger_link" reason="Never"/>
+
+</robot>

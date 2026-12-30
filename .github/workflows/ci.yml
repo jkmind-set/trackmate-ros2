@@ -36,6 +36,9 @@ jobs:
       - name: Run trackmate_safety unit tests
         run: PYTHONPATH=src/trackmate_safety:src/slam pytest src/trackmate_safety/test/ -v
 
+      - name: Run trackmate_arm_mock unit tests
+        run: PYTHONPATH=src/trackmate_arm_mock:src/trackmate_safety pytest src/trackmate_arm_mock/test/ -v
+
       - name: Run trackmate-show unit tests
         run: python -m unittest discover -s deploy/pi5/trackmate-show/tests -v
 

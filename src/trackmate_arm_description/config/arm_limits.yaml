@@ -1,0 +1,86 @@
+# TODO/APPROX: Verify all plate Z-heights, arm-base XY offsets, hole patterns,
+# link lengths, and servo limits on physical Yahboom DOFBOT SE arrival.
+
+chassis:
+  length_m: 0.278        # Verified chassis length
+  width_m: 0.195         # Verified chassis width
+  height_m: 0.182        # Verified chassis height
+  top_deck_length_m: 0.200
+  top_deck_width_m: 0.100
+  lidar_center_xy_m: [-0.060, 0.000]  # TODO/APPROX: verify LiDAR tower XY
+  lidar_radius_m: 0.055               # TODO/APPROX
+  lidar_height_m: 0.070               # TODO/APPROX
+
+# Low tandem compute layout (NOT a 3-plate tower):
+# Pi 5 / STM32 and Jetson Orin Nano Super sit on the SAME low tandem plate,
+# with the DOFBOT SE arm mounting plate positioned low above that plate.
+low_tandem_plate:
+  length_m: 0.228        # TODO/APPROX: verify plate footprint on arrival
+  width_m: 0.148         # TODO/APPROX
+  thickness_m: 0.004     # TODO/APPROX
+  z_above_deck_m: 0.045  # TODO/APPROX: standoff height above chassis top deck
+  pi5_stm32_footprint_m: [0.095, 0.115, 0.036]   # TODO/APPROX [x, y, z]
+  jetson_orin_footprint_m: [0.100, 0.080, 0.040] # TODO/APPROX [x, y, z]
+
+arm_mount_plate:
+  length_m: 0.228             # TODO/APPROX: verify upper arm plate size
+  width_m: 0.148              # TODO/APPROX
+  thickness_m: 0.004          # TODO/APPROX
+  z_above_low_plate_m: 0.055  # TODO/APPROX: standoff clearance above tandem compute
+
+arm_base_offset_m:
+  x: 0.040              # TODO/APPROX: verify DOFBOT SE hole pattern & XY offset
+  y: 0.000              # TODO/APPROX
+  z_above_arm_plate: 0.002  # TODO/APPROX
+
+arm:
+  dof: 6
+  grasp_radius_max_m: 0.30    # TODO/APPROX: verify physical reach envelope
+  stow_joint_tol_rad: 0.08    # Matches Safety Veto v2.3
+  stow_pose_rad: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  home_pose_rad: [0.0, 0.35, -0.70, -0.35, 0.0, 0.0]         # TODO/APPROX
+  ready_chess_pose_rad: [0.0, 0.50, -0.90, -0.50, 0.0, 0.0]  # TODO/APPROX
+
+links_m:
+  base_height: 0.065      # TODO/APPROX: base pedestal to shoulder pivot
+  l1_shoulder: 0.083      # TODO/APPROX: upper arm length
+  l2_elbow: 0.083         # TODO/APPROX: forearm length
+  l3_wrist_to_tcp: 0.115  # TODO/APPROX: wrist + gripper fingers to grasp TCP
+  eye_in_hand_z_m: 0.045  # TODO/APPROX: Aurora 930 Pro bracket above gripper
+
+joints:
+  arm_joint1:
+    lower_rad: -2.60      # TODO/APPROX
+    upper_rad: 2.60       # TODO/APPROX
+    max_vel_rad_s: 1.50   # TODO/APPROX
+    max_effort_nm: 1.50   # TODO/APPROX
+  arm_joint2:
+    lower_rad: -1.57      # TODO/APPROX
+    upper_rad: 1.57       # TODO/APPROX
+    max_vel_rad_s: 1.50   # TODO/APPROX
+    max_effort_nm: 2.00   # TODO/APPROX
+  arm_joint3:
+    lower_rad: -2.20      # TODO/APPROX
+    upper_rad: 2.20       # TODO/APPROX
+    max_vel_rad_s: 1.50   # TODO/APPROX
+    max_effort_nm: 2.00   # TODO/APPROX
+  arm_joint4:
+    lower_rad: -1.80      # TODO/APPROX
+    upper_rad: 1.80       # TODO/APPROX
+    max_vel_rad_s: 1.50   # TODO/APPROX
+    max_effort_nm: 1.50   # TODO/APPROX
+  arm_joint5:
+    lower_rad: -2.60      # TODO/APPROX
+    upper_rad: 2.60       # TODO/APPROX
+    max_vel_rad_s: 2.00   # TODO/APPROX
+    max_effort_nm: 1.00   # TODO/APPROX
+  arm_joint6:
+    lower_rad: -3.14      # TODO/APPROX
+    upper_rad: 3.14       # TODO/APPROX
+    max_vel_rad_s: 2.00   # TODO/APPROX
+    max_effort_nm: 0.80   # TODO/APPROX
+  gripper_joint:
+    lower_m: 0.000        # TODO/APPROX (closed)
+    upper_m: 0.035        # TODO/APPROX (open)
+    max_vel_m_s: 0.05     # TODO/APPROX
+    max_effort_n: 5.0     # TODO/APPROX

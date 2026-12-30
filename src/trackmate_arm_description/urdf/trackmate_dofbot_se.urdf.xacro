@@ -1,0 +1,314 @@
+<?xml version="1.0"?>
+<!--
+  TrackMate + Low Tandem Compute Plate + Arm Mount Plate + Yahboom DOFBOT SE (6-DOF)
+  + Eye-in-Hand Aurora 930 Pro.
+
+  NEVER desk-mounted. Low tandem layout: Pi 5 / STM32 and Jetson Orin Nano Super sit
+  on the SAME low plate, with the DOFBOT SE arm plate mounted low above it.
+
+  TODO/APPROX: Verify ALL unverified plate Z-heights, arm-base XY offsets,
+  mounting hole patterns, link lengths, camera bracket offset, and servo limits
+  on physical DOFBOT SE arrival.
+-->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="trackmate_dofbot_se">
+
+  <!-- Chassis properties (278 x 195 x 182 mm, 100 x 200 mm top deck) -->
+  <xacro:property name="chassis_l" value="0.278"/>
+  <xacro:property name="chassis_w" value="0.195"/>
+  <xacro:property name="chassis_h" value="0.182"/>
+  <xacro:property name="track_w" value="0.038"/>      <!-- TODO/APPROX -->
+  <xacro:property name="track_h" value="0.075"/>      <!-- TODO/APPROX -->
+  <xacro:property name="deck_l" value="0.200"/>
+  <xacro:property name="deck_w" value="0.100"/>
+
+  <!-- LiDAR tower (TODO/APPROX: verify XY and height) -->
+  <xacro:property name="lidar_x" value="-0.060"/>
+  <xacro:property name="lidar_y" value="0.000"/>
+  <xacro:property name="lidar_r" value="0.055"/>
+  <xacro:property name="lidar_h" value="0.070"/>
+
+  <!-- Low tandem compute layout (NOT a 3-plate tower) — TODO/APPROX heights -->
+  <xacro:property name="plate_l" value="0.228"/>
+  <xacro:property name="plate_w" value="0.148"/>
+  <xacro:property name="plate_t" value="0.004"/>
+  <xacro:property name="low_plate_dz" value="0.045"/>  <!-- TODO/APPROX: above top deck -->
+  <xacro:property name="arm_plate_dz" value="0.055"/>  <!-- TODO/APPROX: above low tandem plate -->
+
+  <!-- DOFBOT SE base offset & link lengths — TODO/APPROX verify on arrival -->
+  <xacro:property name="arm_base_x" value="0.040"/>
+  <xacro:property name="arm_base_y" value="0.000"/>
+  <xacro:property name="arm_base_h" value="0.065"/>
+  <xacro:property name="arm_l1" value="0.083"/>
+  <xacro:property name="arm_l2" value="0.083"/>
+  <xacro:property name="arm_l3_wrist" value="0.055"/>
+  <xacro:property name="gripper_len" value="0.060"/>
+  <xacro:property name="aurora_z_above_gripper" value="0.045"/> <!-- TODO/APPROX -->
+
+  <!-- Materials -->
+  <material name="dark_grey"><color rgba="0.20 0.22 0.25 1.0"/></material>
+  <material name="plate_alu"><color rgba="0.72 0.75 0.78 1.0"/></material>
+  <material name="pi_green"><color rgba="0.12 0.55 0.28 1.0"/></material>
+  <material name="jetson_black"><color rgba="0.10 0.12 0.14 1.0"/></material>
+  <material name="arm_blue"><color rgba="0.14 0.42 0.85 1.0"/></material>
+  <material name="camera_cyan"><color rgba="0.10 0.72 0.82 1.0"/></material>
+
+  <!-- Root & chassis -->
+  <link name="base_footprint"/>
+
+  <joint name="base_joint" type="fixed">
+    <parent link="base_footprint"/>
+    <child link="base_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <link name="base_link"/>
+
+  <joint name="chassis_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="chassis_link"/>
+    <origin xyz="0 0 ${chassis_h / 2.0}" rpy="0 0 0"/>
+  </joint>
+
+  <link name="chassis_link">
+    <visual>
+      <geometry><box size="${chassis_l} ${chassis_w} ${chassis_h}"/></geometry>
+      <material name="dark_grey"/>
+    </visual>
+    <collision>
+      <geometry><box size="${chassis_l} ${chassis_w} ${chassis_h}"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Left / Right tracks -->
+  <joint name="left_track_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="left_track_link"/>
+    <origin xyz="0 ${(chassis_w / 2.0) - (track_w / 2.0)} ${track_h / 2.0}" rpy="0 0 0"/>
+  </joint>
+  <link name="left_track_link">
+    <visual><geometry><box size="${chassis_l} ${track_w} ${track_h}"/></geometry><material name="jetson_black"/></visual>
+    <collision><geometry><box size="${chassis_l} ${track_w} ${track_h}"/></geometry></collision>
+  </link>
+
+  <joint name="right_track_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="right_track_link"/>
+    <origin xyz="0 ${-(chassis_w / 2.0) + (track_w / 2.0)} ${track_h / 2.0}" rpy="0 0 0"/>
+  </joint>
+  <link name="right_track_link">
+    <visual><geometry><box size="${chassis_l} ${track_w} ${track_h}"/></geometry><material name="jetson_black"/></visual>
+    <collision><geometry><box size="${chassis_l} ${track_w} ${track_h}"/></geometry></collision>
+  </link>
+
+  <!-- Top deck -->
+  <joint name="top_deck_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="top_deck_link"/>
+    <origin xyz="0 0 ${chassis_h}" rpy="0 0 0"/>
+  </joint>
+  <link name="top_deck_link">
+    <visual><geometry><box size="${deck_l} ${deck_w} 0.004"/></geometry><material name="plate_alu"/></visual>
+    <collision><geometry><box size="${deck_l} ${deck_w} 0.004"/></geometry></collision>
+  </link>
+
+  <!-- LiDAR tower (TODO/APPROX) -->
+  <joint name="lidar_tower_joint" type="fixed">
+    <parent link="top_deck_link"/>
+    <child link="lidar_tower_link"/>
+    <origin xyz="${lidar_x} ${lidar_y} ${lidar_h / 2.0}" rpy="0 0 0"/>
+  </joint>
+  <link name="lidar_tower_link">
+    <visual><geometry><cylinder radius="${lidar_r}" length="${lidar_h}"/></geometry><material name="jetson_black"/></visual>
+    <collision><geometry><cylinder radius="${lidar_r}" length="${lidar_h}"/></geometry></collision>
+  </link>
+
+  <!-- Low tandem compute plate: Pi 5 / STM32 AND Jetson Orin Nano Super on SAME plate (TODO/APPROX) -->
+  <joint name="low_tandem_plate_joint" type="fixed">
+    <parent link="top_deck_link"/>
+    <child link="low_tandem_plate_link"/>
+    <origin xyz="0 0 ${low_plate_dz}" rpy="0 0 0"/>
+  </joint>
+  <link name="low_tandem_plate_link">
+    <visual><geometry><box size="${plate_l} ${plate_w} ${plate_t}"/></geometry><material name="plate_alu"/></visual>
+    <collision><geometry><box size="${plate_l} ${plate_w} ${plate_t}"/></geometry></collision>
+  </link>
+
+  <joint name="pi5_stm32_envelope_joint" type="fixed">
+    <parent link="low_tandem_plate_link"/>
+    <child link="pi5_stm32_envelope_link"/>
+    <!-- TODO/APPROX: rear/side placement on shared low tandem plate -->
+    <origin xyz="-0.055 0.000 ${0.018 + (plate_t / 2.0)}" rpy="0 0 0"/>
+  </joint>
+  <link name="pi5_stm32_envelope_link">
+    <visual><geometry><box size="0.095 0.115 0.036"/></geometry><material name="pi_green"/></visual>
+    <collision><geometry><box size="0.095 0.115 0.036"/></geometry></collision>
+  </link>
+
+  <joint name="jetson_orin_envelope_joint" type="fixed">
+    <parent link="low_tandem_plate_link"/>
+    <child link="jetson_orin_envelope_link"/>
+    <!-- TODO/APPROX: front/side tandem placement alongside Pi 5/STM32 on same low plate -->
+    <origin xyz="0.055 0.000 ${0.020 + (plate_t / 2.0)}" rpy="0 0 0"/>
+  </joint>
+  <link name="jetson_orin_envelope_link">
+    <visual><geometry><box size="0.100 0.080 0.040"/></geometry><material name="jetson_black"/></visual>
+    <collision><geometry><box size="0.100 0.080 0.040"/></geometry></collision>
+  </link>
+
+  <!-- Arm mounting plate (mounted LOW above low tandem compute plate — TODO/APPROX) -->
+  <joint name="arm_mount_plate_joint" type="fixed">
+    <parent link="low_tandem_plate_link"/>
+    <child link="arm_mount_plate_link"/>
+    <origin xyz="0 0 ${arm_plate_dz}" rpy="0 0 0"/>
+  </joint>
+  <link name="arm_mount_plate_link">
+    <visual><geometry><box size="${plate_l} ${plate_w} ${plate_t}"/></geometry><material name="plate_alu"/></visual>
+    <collision><geometry><box size="${plate_l} ${plate_w} ${plate_t}"/></geometry></collision>
+  </link>
+
+  <!-- Yahboom DOFBOT SE 6-DOF Arm (mounted ON arm_mount_plate_link — NEVER desk-mounted) -->
+  <joint name="arm_base_joint" type="fixed">
+    <parent link="arm_mount_plate_link"/>
+    <child link="arm_base_link"/>
+    <!-- TODO/APPROX: verify DOFBOT SE hole pattern & XY offset on arrival -->
+    <origin xyz="${arm_base_x} ${arm_base_y} ${plate_t / 2.0}" rpy="0 0 0"/>
+  </joint>
+  <link name="arm_base_link">
+    <visual><origin xyz="0 0 ${arm_base_h / 2.0}"/><geometry><cylinder radius="0.042" length="${arm_base_h}"/></geometry><material name="arm_blue"/></visual>
+    <collision><origin xyz="0 0 ${arm_base_h / 2.0}"/><geometry><cylinder radius="0.042" length="${arm_base_h}"/></geometry></collision>
+  </link>
+
+  <!-- J1: Base Yaw (TODO/APPROX limits) -->
+  <joint name="arm_joint1" type="revolute">
+    <parent link="arm_base_link"/>
+    <child link="arm_link1"/>
+    <origin xyz="0 0 ${arm_base_h}" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.60" upper="2.60" effort="1.5" velocity="1.5"/>
+  </joint>
+  <link name="arm_link1">
+    <visual><origin xyz="0 0 0.015"/><geometry><box size="0.045 0.045 0.030"/></geometry><material name="arm_blue"/></visual>
+    <collision><origin xyz="0 0 0.015"/><geometry><box size="0.045 0.045 0.030"/></geometry></collision>
+  </link>
+
+  <!-- J2: Shoulder Pitch (TODO/APPROX limits) -->
+  <joint name="arm_joint2" type="revolute">
+    <parent link="arm_link1"/>
+    <child link="arm_link2"/>
+    <origin xyz="0 0 0.025" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.57" upper="1.57" effort="2.0" velocity="1.5"/>
+  </joint>
+  <link name="arm_link2">
+    <visual><origin xyz="${arm_l1 / 2.0} 0 0"/><geometry><box size="${arm_l1} 0.032 0.028"/></geometry><material name="arm_blue"/></visual>
+    <collision><origin xyz="${arm_l1 / 2.0} 0 0"/><geometry><box size="${arm_l1} 0.032 0.028"/></geometry></collision>
+  </link>
+
+  <!-- J3: Elbow Pitch (TODO/APPROX limits) -->
+  <joint name="arm_joint3" type="revolute">
+    <parent link="arm_link2"/>
+    <child link="arm_link3"/>
+    <origin xyz="${arm_l1} 0 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.20" upper="2.20" effort="2.0" velocity="1.5"/>
+  </joint>
+  <link name="arm_link3">
+    <visual><origin xyz="${arm_l2 / 2.0} 0 0"/><geometry><box size="${arm_l2} 0.028 0.026"/></geometry><material name="arm_blue"/></visual>
+    <collision><origin xyz="${arm_l2 / 2.0} 0 0"/><geometry><box size="${arm_l2} 0.028 0.026"/></geometry></collision>
+  </link>
+
+  <!-- J4: Wrist Pitch (TODO/APPROX limits) -->
+  <joint name="arm_joint4" type="revolute">
+    <parent link="arm_link3"/>
+    <child link="arm_link4"/>
+    <origin xyz="${arm_l2} 0 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.80" upper="1.80" effort="1.5" velocity="1.5"/>
+  </joint>
+  <link name="arm_link4">
+    <visual><origin xyz="${arm_l3_wrist / 2.0} 0 0"/><geometry><box size="${arm_l3_wrist} 0.026 0.024"/></geometry><material name="arm_blue"/></visual>
+    <collision><origin xyz="${arm_l3_wrist / 2.0} 0 0"/><geometry><box size="${arm_l3_wrist} 0.026 0.024"/></geometry></collision>
+  </link>
+
+  <!-- J5: Wrist Roll (TODO/APPROX limits) -->
+  <joint name="arm_joint5" type="revolute">
+    <parent link="arm_link4"/>
+    <child link="arm_link5"/>
+    <origin xyz="${arm_l3_wrist} 0 0" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-2.60" upper="2.60" effort="1.0" velocity="2.0"/>
+  </joint>
+  <link name="arm_link5">
+    <visual><geometry><cylinder radius="0.016" length="0.020"/></geometry><material name="dark_grey"/></visual>
+    <collision><geometry><cylinder radius="0.016" length="0.020"/></geometry></collision>
+  </link>
+
+  <!-- J6: Tool Flange Rotation (TODO/APPROX limits) -->
+  <joint name="arm_joint6" type="revolute">
+    <parent link="arm_link5"/>
+    <child link="arm_link6"/>
+    <origin xyz="0.015 0 0" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-3.14" upper="3.14" effort="0.8" velocity="2.0"/>
+  </joint>
+  <link name="arm_link6">
+    <visual><geometry><box size="0.018 0.036 0.024"/></geometry><material name="dark_grey"/></visual>
+    <collision><geometry><box size="0.018 0.036 0.024"/></geometry></collision>
+  </link>
+
+  <!-- Gripper (1-DOF + mimic finger, TODO/APPROX) -->
+  <joint name="gripper_base_joint" type="fixed">
+    <parent link="arm_link6"/>
+    <child link="gripper_base_link"/>
+    <origin xyz="0.010 0 0" rpy="0 0 0"/>
+  </joint>
+  <link name="gripper_base_link">
+    <visual><geometry><box size="0.024 0.044 0.022"/></geometry><material name="dark_grey"/></visual>
+    <collision><geometry><box size="0.024 0.044 0.022"/></geometry></collision>
+  </link>
+
+  <joint name="gripper_joint" type="prismatic">
+    <parent link="gripper_base_link"/>
+    <child link="gripper_left_finger_link"/>
+    <origin xyz="0.012 0.008 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="0.0" upper="0.035" effort="5.0" velocity="0.05"/>
+  </joint>
+  <link name="gripper_left_finger_link">
+    <visual><origin xyz="${gripper_len / 2.0} 0 0"/><geometry><box size="${gripper_len} 0.008 0.014"/></geometry><material name="arm_blue"/></visual>
+    <collision><origin xyz="${gripper_len / 2.0} 0 0"/><geometry><box size="${gripper_len} 0.008 0.014"/></geometry></collision>
+  </link>
+
+  <joint name="gripper_right_finger_joint" type="prismatic">
+    <parent link="gripper_base_link"/>
+    <child link="gripper_right_finger_link"/>
+    <origin xyz="0.012 -0.008 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.035" upper="0.0" effort="5.0" velocity="0.05"/>
+    <mimic joint="gripper_joint" multiplier="-1.0" offset="0.0"/>
+  </joint>
+  <link name="gripper_right_finger_link">
+    <visual><origin xyz="${gripper_len / 2.0} 0 0"/><geometry><box size="${gripper_len} 0.008 0.014"/></geometry><material name="arm_blue"/></visual>
+    <collision><origin xyz="${gripper_len / 2.0} 0 0"/><geometry><box size="${gripper_len} 0.008 0.014"/></geometry></collision>
+  </link>
+
+  <joint name="gripper_tcp_joint" type="fixed">
+    <parent link="gripper_base_link"/>
+    <child link="gripper_tcp_link"/>
+    <origin xyz="${gripper_len} 0 0" rpy="0 0 0"/>
+  </joint>
+  <link name="gripper_tcp_link"/>
+
+  <!-- Aurora 930 Pro eye-in-hand camera mounted ABOVE gripper (NOT on fixed front bracket) -->
+  <joint name="aurora_eye_in_hand_joint" type="fixed">
+    <parent link="gripper_base_link"/>
+    <child link="aurora_eye_in_hand_link"/>
+    <!-- TODO/APPROX: verify camera bracket offset above gripper on arrival -->
+    <origin xyz="0.0 0.0 ${aurora_z_above_gripper}" rpy="0 0 0"/>
+  </joint>
+  <link name="aurora_eye_in_hand_link">
+    <visual><geometry><box size="0.030 0.090 0.025"/></geometry><material name="camera_cyan"/></visual>
+    <collision><geometry><box size="0.030 0.090 0.025"/></geometry></collision>
+  </link>
+
+</robot>
