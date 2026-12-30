@@ -1,0 +1,11 @@
+# Plain ROS service — MUST ALWAYS reject override_type != "" or torque_off == true.
+# No is_master field: authenticated overrides enter ONLY via trackmate_api :8090 -> chmod 600 Unix socket.
+
+uint8 requested_mode
+string override_type
+string override_reason
+bool torque_off
+---
+bool accepted
+uint8 active_mode
+string reason

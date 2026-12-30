@@ -66,3 +66,8 @@ src/simulations/mentorpi_description/meshes/tank/wheel_link.stl
 *.db-wal
 *.db-shm
 trackmate_memory.db*
+
+# Safety supervisor runtime state & audit logs
+*.sock
+safety_audit.jsonl
+.trackmate_state/

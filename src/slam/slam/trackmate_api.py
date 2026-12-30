@@ -339,6 +339,7 @@ class TrackMateApiNode(Node):
         self.declare_parameter('api_guest_token_file', DEFAULT_GUEST_TOKEN_FILE)
         self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
         self.declare_parameter('memory_db_path', DEFAULT_MEMORY_DB_PATH)
+        self.declare_parameter('safety_override_socket', '/home/ubuntu/.trackmate_state/safety_override.sock')
         self.declare_parameter('patrol_lights', False)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
@@ -476,6 +477,7 @@ class TrackMateApiNode(Node):
         self._low_battery_logged = False
         self._last_logged_room: str | None = None
         self.memory_db_path = str(self.get_parameter('memory_db_path').value).strip() or DEFAULT_MEMORY_DB_PATH
+        self.safety_override_socket = str(self.get_parameter('safety_override_socket').value).strip() or '/home/ubuntu/.trackmate_state/safety_override.sock'
         try:
             self.memory: TrackMateMemoryStore | None = TrackMateMemoryStore(self.memory_db_path)
         except Exception as exc:
@@ -2388,6 +2390,12 @@ class TrackMateApiNode(Node):
                         if not enabled:
                             node._publish_rgb((0, 0, 0), (0, 0, 0))
                         self._send_json(200, {'ok': True, 'patrol_lights': enabled})
+                elif path == '/api/safety/override':
+                    if decision.role != 'master':
+                        self._send_json(403, {'ok': False, 'error': 'Forbidden: master token required'})
+                    else:
+                        code, payload = node.send_safety_override(body_data, caller=f'trackmate_api:{decision.role}')
+                        self._send_json(code, payload)
                 elif path.startswith('/api/show/'):
                     show_name = urllib.parse.unquote(path[len('/api/show/'):]).strip().lower()
                     if show_name in ('off', 'stop'):
@@ -2407,6 +2415,58 @@ class TrackMateApiNode(Node):
 
         ThreadingHTTPServer.allow_reuse_address = True
         return ThreadingHTTPServer((self.bind_host, self.port), Handler)
+
+    def send_safety_override(
+        self,
+        body_data: dict[str, Any],
+        *,
+        caller: str = 'trackmate_api:master',
+    ) -> tuple[int, dict[str, Any]]:
+        """Forward a Bearer-authenticated override strictly over local chmod-0600 Unix domain socket."""
+        import socket as _socket
+
+        payload = {
+            'requested_mode': int(body_data.get('requested_mode', 0)),
+            'override_type': str(body_data.get('override_type') or ''),
+            'override_reason': str(body_data.get('override_reason') or ''),
+            'torque_off': bool(body_data.get('torque_off', False)),
+            'caller': caller,
+        }
+        sock_path = self.safety_override_socket
+        cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        cli.settimeout(2.0)
+        try:
+            cli.connect(sock_path)
+            cli.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+            chunks: list[bytes] = []
+            total = 0
+            while total < 16384:
+                data = cli.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+                total += len(data)
+                if b'\n' in data:
+                    break
+            raw = b''.join(chunks).split(b'\n', 1)[0].decode('utf-8', 'ignore').strip()
+            resp = json.loads(raw) if raw else {'accepted': False, 'status_code': 502, 'reason': 'Empty response'}
+            status_code = int(resp.get('status_code', 200 if resp.get('accepted') else 409))
+            resp['ok'] = bool(resp.get('accepted', False))
+            return status_code, resp
+        except OSError as exc:
+            return 503, {
+                'ok': False,
+                'accepted': False,
+                'error': f'Safety supervisor Unix socket unavailable ({sock_path}): {exc}',
+            }
+        except Exception as exc:
+            return 500, {
+                'ok': False,
+                'accepted': False,
+                'error': f'Safety override forwarding error: {exc}',
+            }
+        finally:
+            cli.close()
 
     def destroy_node(self) -> bool:
         try:

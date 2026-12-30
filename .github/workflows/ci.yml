@@ -33,6 +33,9 @@ jobs:
             --ignore=src/slam/test/test_pep257.py \
             -v
 
+      - name: Run trackmate_safety unit tests
+        run: PYTHONPATH=src/trackmate_safety:src/slam pytest src/trackmate_safety/test/ -v
+
       - name: Run trackmate-show unit tests
         run: python -m unittest discover -s deploy/pi5/trackmate-show/tests -v
 

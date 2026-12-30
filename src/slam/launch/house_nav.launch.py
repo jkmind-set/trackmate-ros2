@@ -65,6 +65,7 @@ def launch_setup(context):
     rosbridge_address = LaunchConfiguration('rosbridge_address', default='').perform(context)
     enable_rumi_driving = LaunchConfiguration('enable_rumi_driving', default='false').perform(context)
     rumi_driving_enabled = enable_rumi_driving.lower() == 'true'
+    enable_safety_supervisor = LaunchConfiguration('enable_safety_supervisor', default='false').perform(context)
     patrol_dwell_sec = float(LaunchConfiguration('patrol_dwell_sec', default='20.0').perform(context))
     patrol_lookaround = LaunchConfiguration('patrol_lookaround', default='false').perform(context)
     patrol_lookaround_dwell_sec = float(
@@ -389,6 +390,15 @@ def launch_setup(context):
         )
         group_actions.append(TimerAction(period=15.0, actions=[api_node]))
 
+    if enable_safety_supervisor.lower() == 'true':
+        safety_node = Node(
+            package='trackmate_safety',
+            executable='safety_supervisor',
+            name='safety_supervisor',
+            output='screen',
+        )
+        group_actions.append(TimerAction(period=16.0, actions=[safety_node]))
+
     bringup_group = GroupAction(actions=group_actions)
 
     return [
@@ -409,6 +419,7 @@ def launch_setup(context):
         DeclareLaunchArgument('rosbridge_port', default_value='9090'),
         DeclareLaunchArgument('rosbridge_address', default_value=''),
         DeclareLaunchArgument('enable_rumi_driving', default_value='false'),
+        DeclareLaunchArgument('enable_safety_supervisor', default_value='false'),
         DeclareLaunchArgument('patrol_dwell_sec', default_value='20.0'),
         DeclareLaunchArgument('patrol_lookaround', default_value='false'),
         DeclareLaunchArgument('patrol_lookaround_dwell_sec', default_value='40.0'),
