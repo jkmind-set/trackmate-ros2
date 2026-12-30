@@ -11,9 +11,11 @@ from __future__ import annotations
 import argparse
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
+import yaml
 
 STATUS_REACHABLE = 'REACHABLE'
 STATUS_COLLISION = 'COLLISION'
@@ -88,7 +90,7 @@ class ArmGeometryConfig:
     l3_tcp_m: float = 0.115
     eye_in_hand_z_m: float = 0.045
     grasp_radius_max_m: float = 0.30
-    sweet_spot_r_m: float = 0.20
+    sweet_spot_r_m: float = 0.145  # TODO/APPROX: inside top-down wrist reach l1+l2=0.166m and clear of chassis
     link_clearance_m: float = 0.012
     q1_limits: tuple[float, float] = (-2.60, 2.60)
     q2_limits: tuple[float, float] = (-1.57, 1.57)
@@ -153,6 +155,73 @@ def square_center_xyz(square: str, board: ChessBoardConfig) -> tuple[float, floa
     return (round(x, 4), round(y, 4), round(z, 4))
 
 
+@dataclass(frozen=True)
+class ChessSlotsConfig:
+    """Off-board graveyard & promotion spare bank coordinates in board-frame meters."""
+
+    graveyard_slots: dict[str, tuple[float, float, float]]
+    promotion_spare_bank: dict[str, tuple[float, float, float]]
+
+
+def default_chess_slots_path() -> Path:
+    return Path(__file__).resolve().parent.parent / 'config' / 'chess_slots.yaml'
+
+
+def load_chess_slots(path: Optional[str | Path] = None) -> ChessSlotsConfig:
+    """Load graveyard_slots and promotion_spare_bank from YAML."""
+    cfg_path = Path(path) if path is not None else default_chess_slots_path()
+    with open(cfg_path, 'r', encoding='utf-8') as f:
+        raw = yaml.safe_load(f) or {}
+
+    def _parse_map(section: str) -> dict[str, tuple[float, float, float]]:
+        data = raw.get(section) or {}
+        out: dict[str, tuple[float, float, float]] = {}
+        for k, vals in data.items():
+            if not isinstance(vals, (list, tuple)) or len(vals) != 3:
+                raise ValueError(f'Invalid coordinate for {section}.{k}: {vals}')
+            out[str(k)] = (float(vals[0]), float(vals[1]), float(vals[2]))
+        return out
+
+    return ChessSlotsConfig(
+        graveyard_slots=_parse_map('graveyard_slots'),
+        promotion_spare_bank=_parse_map('promotion_spare_bank'),
+    )
+
+
+def slot_world_xyz(
+    slot_id: str,
+    board: ChessBoardConfig,
+    slots: Optional[ChessSlotsConfig] = None,
+) -> tuple[float, float, float]:
+    """Resolve `'a1'..'h8'`, `'graveyard:g0'..'graveyard:g15'`, or `'promo:Q/R/B/N'` to robot-base XYZ."""
+    sid = slot_id.strip()
+    if sid.startswith('graveyard:'):
+        key = sid.split(':', 1)[1]
+        cfg = slots if slots is not None else load_chess_slots()
+        if key not in cfg.graveyard_slots:
+            raise KeyError(f'Unknown graveyard slot: {key}')
+        ox, oy, oz = cfg.graveyard_slots[key]
+        bx, by = board.base_offset_xy_m
+        return (
+            round(bx + ox, 4),
+            round(by + oy, 4),
+            round(board.board_height_z_m + oz + board.piece_grasp_z_offset_m, 4),
+        )
+    if sid.startswith('promo:'):
+        key = sid.split(':', 1)[1].upper()
+        cfg = slots if slots is not None else load_chess_slots()
+        if key not in cfg.promotion_spare_bank:
+            raise KeyError(f'Unknown promotion spare piece: {key}')
+        ox, oy, oz = cfg.promotion_spare_bank[key]
+        bx, by = board.base_offset_xy_m
+        return (
+            round(bx + ox, 4),
+            round(by + oy, 4),
+            round(board.board_height_z_m + oz + board.piece_grasp_z_offset_m, 4),
+        )
+    return square_center_xyz(sid, board)
+
+
 def _segment_collides(
     p0: np.ndarray,
     p1: np.ndarray,
@@ -178,12 +247,14 @@ def _compute_reposition(tx: float, ty: float, arm: ArmGeometryConfig) -> tuple[f
     return (round(dx, 3), round(dy, 3))
 
 
-def check_square_reach(
-    square: str,
+def check_point_reach(
+    label: str,
+    target_xyz_m: tuple[float, float, float],
     board: ChessBoardConfig = ChessBoardConfig(),
     arm: ArmGeometryConfig = ArmGeometryConfig(),
 ) -> SquareReachResult:
-    tx, ty, tz = square_center_xyz(square, board)
+    """Check reachability, gripper orientation, and self-collision for an arbitrary robot-base XYZ point."""
+    tx, ty, tz = target_xyz_m
     ax, ay, az = arm.arm_base_xyz_m
     dx_b = tx - ax
     dy_b = ty - ay
@@ -195,7 +266,7 @@ def check_square_reach(
     tcp_hit = _segment_collides(tcp_pt, tcp_pt, arm, samples=1)
     if tcp_hit is not None:
         return SquareReachResult(
-            square=square.lower(),
+            square=label,
             status=STATUS_COLLISION,
             target_xyz_m=(tx, ty, tz),
             horiz_dist_m=round(r_horiz, 3),
@@ -206,7 +277,7 @@ def check_square_reach(
     # Check base grasp radius cap
     if r_horiz > arm.grasp_radius_max_m:
         return SquareReachResult(
-            square=square.lower(),
+            square=label,
             status=STATUS_OUT_OF_REACH,
             target_xyz_m=(tx, ty, tz),
             horiz_dist_m=round(r_horiz, 3),
@@ -224,7 +295,7 @@ def check_square_reach(
     l1, l2 = arm.l1_m, arm.l2_m
     if d_wrist > (l1 + l2) + 1e-6 or d_wrist < abs(l1 - l2) - 1e-6:
         return SquareReachResult(
-            square=square.lower(),
+            square=label,
             status=STATUS_OUT_OF_REACH,
             target_xyz_m=(tx, ty, tz),
             horiz_dist_m=round(r_horiz, 3),
@@ -256,7 +327,7 @@ def check_square_reach(
 
     if not valid_orientation_solutions:
         return SquareReachResult(
-            square=square.lower(),
+            square=label,
             status=STATUS_ORIENTATION_FAIL,
             target_xyz_m=(tx, ty, tz),
             horiz_dist_m=round(r_horiz, 3),
@@ -267,7 +338,6 @@ def check_square_reach(
     # Self-collision check for each valid IK branch (shoulder->elbow->wrist->TCP + eye-in-hand)
     last_hit = ''
     cos_q1, sin_q1 = math.cos(q1), math.sin(q1)
-    sh_pt = np.array([ax, ay, sh_z], dtype=float)
     for sol in valid_orientation_solutions:
         _q1, q2, q3, q4 = sol
         el_r = l1 * math.cos(q2)
@@ -289,7 +359,7 @@ def check_square_reach(
         )
         if hit is None:
             return SquareReachResult(
-                square=square.lower(),
+                square=label,
                 status=STATUS_REACHABLE,
                 target_xyz_m=(tx, ty, tz),
                 horiz_dist_m=round(r_horiz, 3),
@@ -300,13 +370,22 @@ def check_square_reach(
         last_hit = hit
 
     return SquareReachResult(
-        square=square.lower(),
+        square=label,
         status=STATUS_COLLISION,
         target_xyz_m=(tx, ty, tz),
         horiz_dist_m=round(r_horiz, 3),
         reposition_dx_dy_m=_compute_reposition(tx, ty, arm),
         reason=f'arm/gripper collides with {last_hit}',
     )
+
+
+def check_square_reach(
+    square: str,
+    board: ChessBoardConfig = ChessBoardConfig(),
+    arm: ArmGeometryConfig = ArmGeometryConfig(),
+) -> SquareReachResult:
+    tx, ty, tz = square_center_xyz(square, board)
+    return check_point_reach(square.lower(), (tx, ty, tz), board, arm)
 
 
 def evaluate_chessboard(

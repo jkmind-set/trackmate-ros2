@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
 from trackmate_safety.safety_core import (
+    DEFAULT_CARRY_TARGETS,
+    DEFAULT_CARRY_TOL_RAD,
     DEFAULT_LEASE_TTL_MS,
     DEFAULT_STOW_TARGETS,
     DEFAULT_STOW_TOL_RAD,
@@ -71,6 +73,8 @@ class GatedArmExecutorCore:
         *,
         stow_joint_tol_rad: float = DEFAULT_STOW_TOL_RAD,
         stow_joint_targets: Sequence[float] = DEFAULT_STOW_TARGETS,
+        carry_joint_tol_rad: float = DEFAULT_CARRY_TOL_RAD,
+        carry_joint_targets: Sequence[float] = DEFAULT_CARRY_TARGETS,
         lease_ttl_ms: int = DEFAULT_LEASE_TTL_MS,
         mono_clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -78,6 +82,8 @@ class GatedArmExecutorCore:
         self._mono = mono_clock
         self.stow_joint_tol_rad = float(stow_joint_tol_rad)
         self.stow_joint_targets = tuple(float(x) for x in stow_joint_targets)
+        self.carry_joint_tol_rad = float(carry_joint_tol_rad)
+        self.carry_joint_targets = tuple(float(x) for x in carry_joint_targets)
         self.lease_ttl_ms = int(lease_ttl_ms)
 
         # Latest valid lease metadata
@@ -85,6 +91,7 @@ class GatedArmExecutorCore:
         self.last_seq: int = 0
         self.last_valid_lease_mono: Optional[float] = None
         self.lease_mode: int = MODE_IDLE
+        self.carry_mode: bool = False
         self.arm_permitted: bool = False
         self.estop_active: bool = False
         self.estop_torque_off: bool = False
@@ -92,6 +99,7 @@ class GatedArmExecutorCore:
         # Arm physical state
         self.joint_positions: list[float] = list(self.stow_joint_targets)
         self.gripper_empty: bool = True
+        self.drop_detected: bool = False
         self.arm_state: int = STATE_STOWED
         self.estop_latched: bool = False
         self.fault_code: int = FAULT_NONE
@@ -110,6 +118,16 @@ class GatedArmExecutorCore:
         return all(
             math.isfinite(p) and abs(p - t) <= self.stow_joint_tol_rad
             for p, t in zip(self.joint_positions, self.stow_joint_targets)
+        )
+
+    def _is_carry_ready_locked(self) -> bool:
+        if self.gripper_empty or self.drop_detected or len(self.joint_positions) != 6:
+            return False
+        if self.fault_code in SEVERE_TORQUE_OFF_FAULTS:
+            return False
+        return all(
+            math.isfinite(p) and abs(p - t) <= self.carry_joint_tol_rad
+            for p, t in zip(self.joint_positions, self.carry_joint_targets)
         )
 
     def _cancel_active_locked(self, target_state: int, reason: str) -> None:
@@ -132,6 +150,7 @@ class GatedArmExecutorCore:
         estop_active: bool,
         estop_torque_off: bool,
         lease_ttl_ms: Optional[int] = None,
+        carry_mode: bool = False,
         now_mono: Optional[float] = None,
     ) -> tuple[bool, str]:
         del mono_ns
@@ -153,6 +172,7 @@ class GatedArmExecutorCore:
 
             self.last_valid_lease_mono = now
             self.lease_mode = int(mode)
+            self.carry_mode = bool(carry_mode)
             self.arm_permitted = bool(arm_permitted)
             self.estop_active = bool(estop_active)
             self.estop_torque_off = bool(estop_torque_off)
@@ -283,6 +303,8 @@ class GatedArmExecutorCore:
                 'joint_positions': list(self.joint_positions),
                 'fault_code': self.fault_code,
                 'fault_reason': self.fault_reason,
+                'carry_ready': self._is_carry_ready_locked(),
+                'drop_detected': self.drop_detected,
                 'active_trajectory': bool(self._traj_points),
                 'last_cancel_reason': self.last_cancel_reason,
             }
@@ -299,5 +321,13 @@ class GatedArmExecutorCore:
     def set_gripper_empty(self, empty: bool) -> None:
         with self._lock:
             self.gripper_empty = bool(empty)
+            if self.gripper_empty:
+                self.drop_detected = False
             if not self._traj_points and self.arm_state in (STATE_STOWED, STATE_HOLD):
                 self.arm_state = STATE_STOWED if self._is_stowed_locked() else STATE_HOLD
+
+    def set_drop_detected(self, detected: bool) -> None:
+        with self._lock:
+            self.drop_detected = bool(detected)
+            if self.drop_detected:
+                self._cancel_active_locked(STATE_HOLD, 'drop_detected')

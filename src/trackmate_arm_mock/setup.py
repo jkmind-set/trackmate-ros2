@@ -1,3 +1,4 @@
+from glob import glob
 from setuptools import setup
 
 package_name = 'trackmate_arm_mock'
@@ -9,6 +10,7 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+        ('share/' + package_name + '/config', glob('config/*.yaml')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -21,6 +23,7 @@ setup(
         'console_scripts': [
             'gated_arm_action_mock = trackmate_arm_mock.gated_arm_action_mock:main',
             'chess_reach_checker = trackmate_arm_mock.chess_reach_checker:main',
+            'chess_reposition_fsm = trackmate_arm_mock.chess_reposition_fsm:main',
         ],
     },
 )

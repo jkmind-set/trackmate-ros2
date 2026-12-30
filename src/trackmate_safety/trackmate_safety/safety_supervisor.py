@@ -94,6 +94,8 @@ class SafetySupervisorNode(Node):
             joint_positions=list(msg.joint_positions),
             fault_code=int(msg.fault_code),
             fault_reason=str(msg.fault_reason),
+            carry_ready=bool(msg.carry_ready),
+            drop_detected=bool(msg.drop_detected),
         )
 
     def _cmd_vel_cb(self, msg: Twist) -> None:
@@ -138,6 +140,7 @@ class SafetySupervisorNode(Node):
         msg.estop_active = bool(data['estop_active'])
         msg.estop_torque_off = bool(data['estop_torque_off'])
         msg.lease_ttl_ms = int(data['lease_ttl_ms'])
+        msg.carry_mode = bool(data.get('carry_mode', False))
         self.lease_pub.publish(msg)
 
     def destroy_node(self) -> bool:

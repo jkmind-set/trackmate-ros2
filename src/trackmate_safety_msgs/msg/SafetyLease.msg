@@ -14,3 +14,4 @@ bool arm_permitted
 bool estop_active
 bool estop_torque_off
 uint32 lease_ttl_ms
+bool carry_mode

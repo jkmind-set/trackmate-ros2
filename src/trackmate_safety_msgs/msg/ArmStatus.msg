@@ -22,3 +22,5 @@ bool estop_latched
 float64[6] joint_positions
 uint8 fault_code
 string fault_reason
+bool carry_ready
+bool drop_detected

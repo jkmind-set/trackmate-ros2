@@ -83,8 +83,38 @@ DEFAULT_ARM_TIMEOUT_MS = 500
 DEFAULT_VEL_SETTLE_MS = 500
 DEFAULT_STOW_TOL_RAD = 0.08
 DEFAULT_STOW_TARGETS: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+# TODO/APPROX: tune tucked carry pose & tolerances after DOFBOT SE arrival
+DEFAULT_CARRY_TOL_RAD = 0.08
+DEFAULT_CARRY_TARGETS: tuple[float, ...] = (0.0, 0.25, -0.50, -0.25, 0.0, 0.0)
+CARRY_MAX_LINEAR_MPS = 0.08
+CARRY_MAX_ANGULAR_RPS = 0.25
 DEFAULT_FLOAT_RAIL_MV = 8200
 VELOCITY_ZERO_DEADBAND = 1e-3
+
+
+def arbitrate_cmd_vel(
+    mode: int,
+    carry_mode: bool,
+    drop_detected: bool,
+    linear_x: float,
+    angular_z: float,
+    *,
+    carry_max_linear: float = CARRY_MAX_LINEAR_MPS,
+    carry_max_angular: float = CARRY_MAX_ANGULAR_RPS,
+) -> tuple[float, float]:
+    """Pi 5 /cmd_vel arbiter: enforce carry-mode speed cap and hard zero on drop/non-DRIVE."""
+    lx = float(linear_x)
+    az = float(angular_z)
+    if not math.isfinite(lx) or not math.isfinite(az):
+        return (0.0, 0.0)
+    if int(mode) != MODE_DRIVE or bool(drop_detected):
+        return (0.0, 0.0)
+    if bool(carry_mode):
+        max_lin = abs(float(carry_max_linear))
+        max_ang = abs(float(carry_max_angular))
+        lx = max(-max_lin, min(max_lin, lx))
+        az = max(-max_ang, min(max_ang, az))
+    return (lx, az)
 
 _NON_PERSISTENT_FSTYPES = frozenset({'overlay', 'overlayfs', 'tmpfs', 'ramfs'})
 
@@ -215,6 +245,10 @@ class SafetySupervisorCore:
         audit_log_path: str = DEFAULT_AUDIT_LOG,
         stow_joint_tol_rad: float = DEFAULT_STOW_TOL_RAD,
         stow_joint_targets: Sequence[float] = DEFAULT_STOW_TARGETS,
+        carry_joint_tol_rad: float = DEFAULT_CARRY_TOL_RAD,
+        carry_joint_targets: Sequence[float] = DEFAULT_CARRY_TARGETS,
+        carry_max_linear_mps: float = CARRY_MAX_LINEAR_MPS,
+        carry_max_angular_rps: float = CARRY_MAX_ANGULAR_RPS,
         lease_ttl_ms: int = DEFAULT_LEASE_TTL_MS,
         arm_timeout_ms: int = DEFAULT_ARM_TIMEOUT_MS,
         vel_settle_ms: int = DEFAULT_VEL_SETTLE_MS,
@@ -228,6 +262,10 @@ class SafetySupervisorCore:
         self.seq = 0
         self.stow_joint_tol_rad = float(stow_joint_tol_rad)
         self.stow_joint_targets = tuple(float(x) for x in stow_joint_targets)
+        self.carry_joint_tol_rad = float(carry_joint_tol_rad)
+        self.carry_joint_targets = tuple(float(x) for x in carry_joint_targets)
+        self.carry_max_linear_mps = float(carry_max_linear_mps)
+        self.carry_max_angular_rps = float(carry_max_angular_rps)
         self.lease_ttl_ms = int(lease_ttl_ms)
         self.arm_timeout_ms = int(arm_timeout_ms)
         self.vel_settle_ms = int(vel_settle_ms)
@@ -236,12 +274,15 @@ class SafetySupervisorCore:
 
         # Mode state (safe default: IDLE)
         self.mode: int = MODE_IDLE
+        self.carry_mode: bool = False
         self.estop_torque_off: bool = False
 
         # Arm telemetry state
         self.arm_state: int = STATE_UNKNOWN
         self.last_known_arm_state: int = STATE_UNKNOWN
         self.arm_gripper_empty: bool = False
+        self.arm_carry_ready: bool = False
+        self.arm_drop_detected: bool = False
         self.arm_joints: tuple[float, ...] = ()
         self.arm_fault_code: int = FAULT_NONE
         self.arm_fault_reason: str = ''
@@ -267,6 +308,8 @@ class SafetySupervisorCore:
         joint_positions: Sequence[float],
         fault_code: int = FAULT_NONE,
         fault_reason: str = '',
+        carry_ready: bool = False,
+        drop_detected: bool = False,
         now_mono: Optional[float] = None,
     ) -> None:
         now = self._mono() if now_mono is None else float(now_mono)
@@ -275,6 +318,8 @@ class SafetySupervisorCore:
             if self.arm_state != STATE_UNKNOWN:
                 self.last_known_arm_state = self.arm_state
             self.arm_gripper_empty = bool(gripper_empty)
+            self.arm_carry_ready = bool(carry_ready)
+            self.arm_drop_detected = bool(drop_detected)
             self.arm_joints = tuple(float(j) for j in joint_positions)
             self.arm_fault_code = int(fault_code)
             self.arm_fault_reason = str(fault_reason or '')
@@ -282,6 +327,7 @@ class SafetySupervisorCore:
 
             if self.arm_fault_code in SEVERE_TORQUE_OFF_FAULTS:
                 self.mode = MODE_ESTOP
+                self.carry_mode = False
                 self.estop_torque_off = True
                 self._audit_locked(
                     event='auto_estop_fault',
@@ -291,6 +337,21 @@ class SafetySupervisorCore:
                     override_type='',
                     override_reason='',
                     reason=f'Severe arm fault {self.arm_fault_code}: {self.arm_fault_reason}',
+                    now=now,
+                )
+            elif self.carry_mode and self.arm_drop_detected:
+                self.mode = MODE_IDLE
+                self.carry_mode = False
+                self.linear_x = 0.0
+                self.angular_z = 0.0
+                self._audit_locked(
+                    event='carry_drop_abort',
+                    source='arm_status',
+                    requested_mode=MODE_IDLE,
+                    accepted=True,
+                    override_type='',
+                    override_reason='',
+                    reason='Dropped piece detected during carry drive; aborted to IDLE and zeroed /cmd_vel',
                     now=now,
                 )
 
@@ -358,6 +419,108 @@ class SafetySupervisorCore:
             if not math.isfinite(pos) or abs(pos - tgt) > self.stow_joint_tol_rad:
                 return False, f'joint[{i}]={pos:.3f} outside stow tol {self.stow_joint_tol_rad:.3f} rad'
         return True, 'ok'
+
+    def _is_arm_carry_ready_verified_locked(self, now: float) -> tuple[bool, str]:
+        eff = self._effective_arm_state_locked(now)
+        if eff not in (STATE_HOLD, STATE_STOWED):
+            return False, f'arm_state is {STATE_NAMES.get(eff, eff)}, must be HOLD/STOWED for carry drive'
+        if not self.arm_carry_ready:
+            return False, 'arm carry_ready is false'
+        if self.arm_gripper_empty:
+            return False, 'gripper_empty is true (no piece held)'
+        if self.arm_drop_detected:
+            return False, 'drop_detected is true'
+        if len(self.arm_joints) != 6 or len(self.carry_joint_targets) != 6:
+            return False, f'expected 6 joint positions, got {len(self.arm_joints)}'
+        for i, (pos, tgt) in enumerate(zip(self.arm_joints, self.carry_joint_targets)):
+            if not math.isfinite(pos) or abs(pos - tgt) > self.carry_joint_tol_rad:
+                return False, f'joint[{i}]={pos:.3f} outside carry tol {self.carry_joint_tol_rad:.3f} rad'
+        return True, 'ok'
+
+    def request_carry_drive(
+        self,
+        *,
+        caller: str = 'chess_reposition_fsm',
+        now_mono: Optional[float] = None,
+    ) -> ModeDecision:
+        """Request MODE_DRIVE with carry_mode=True (requires tucked carry_ready, held piece, no drop)."""
+        now = self._mono() if now_mono is None else float(now_mono)
+        with self._lock:
+            if self._is_charging_blocked_locked():
+                msg = 'CARRY_DRIVE blocked: charging or float-rail lock (>= 8200 mV) active'
+                self._audit_locked(
+                    event='carry_drive_rejected',
+                    source=caller,
+                    requested_mode=MODE_DRIVE,
+                    accepted=False,
+                    override_type='',
+                    override_reason='',
+                    reason=msg,
+                    now=now,
+                )
+                return ModeDecision(
+                    accepted=False,
+                    active_mode=self.mode,
+                    reason=msg,
+                    estop_torque_off=self.estop_torque_off,
+                    status_code=409,
+                )
+
+            ok, why = self._is_arm_carry_ready_verified_locked(now)
+            if not ok:
+                msg = f'CARRY_DRIVE blocked: {why}'
+                self._audit_locked(
+                    event='carry_drive_rejected',
+                    source=caller,
+                    requested_mode=MODE_DRIVE,
+                    accepted=False,
+                    override_type='',
+                    override_reason='',
+                    reason=msg,
+                    now=now,
+                )
+                return ModeDecision(
+                    accepted=False,
+                    active_mode=self.mode,
+                    reason=msg,
+                    estop_torque_off=self.estop_torque_off,
+                    status_code=409,
+                )
+
+            self.mode = MODE_DRIVE
+            self.carry_mode = True
+            self.estop_torque_off = False
+            reason = 'CARRY_DRIVE granted (carry_ready=true, gripper holding piece)'
+            self._audit_locked(
+                event='carry_drive_granted',
+                source=caller,
+                requested_mode=MODE_DRIVE,
+                accepted=True,
+                override_type='',
+                override_reason='',
+                reason=reason,
+                now=now,
+            )
+            return ModeDecision(
+                accepted=True,
+                active_mode=self.mode,
+                reason=reason,
+                estop_torque_off=False,
+                status_code=200,
+            )
+
+    def clamp_cmd_vel(self, linear_x: float, angular_z: float) -> tuple[float, float]:
+        """Arbitrate chassis /cmd_vel using current mode, carry_mode, and drop_detected state."""
+        with self._lock:
+            return arbitrate_cmd_vel(
+                self.mode,
+                self.carry_mode,
+                self.arm_drop_detected,
+                linear_x,
+                angular_z,
+                carry_max_linear=self.carry_max_linear_mps,
+                carry_max_angular=self.carry_max_angular_rps,
+            )
 
     def _velocity_settled_locked(self, now: float) -> tuple[bool, float]:
         if self.last_nonzero_vel_mono is None:
@@ -526,6 +689,7 @@ class SafetySupervisorCore:
 
         if requested_mode == MODE_ESTOP:
             self.mode = MODE_ESTOP
+            self.carry_mode = False
             want_torque_off = (
                 self.arm_fault_code in SEVERE_TORQUE_OFF_FAULTS
                 or (authenticated and torque_off and override_type == OVERRIDE_ESTOP_TORQUE_OFF)
@@ -552,6 +716,7 @@ class SafetySupervisorCore:
 
         if requested_mode == MODE_IDLE:
             self.mode = MODE_IDLE
+            self.carry_mode = False
             self.estop_torque_off = self.arm_fault_code in SEVERE_TORQUE_OFF_FAULTS
             reason = 'Entered IDLE mode'
             self._audit_locked(
@@ -600,6 +765,7 @@ class SafetySupervisorCore:
                     and self.last_known_arm_state == STATE_STOWED
                 ):
                     self.mode = MODE_DRIVE
+                    self.carry_mode = False
                     self.estop_torque_off = False
                     reason = 'DRIVE granted via authenticated drive_with_unknown_arm (last_known=STOWED)'
                     self._audit_locked(
@@ -663,6 +829,7 @@ class SafetySupervisorCore:
                 )
 
             self.mode = MODE_DRIVE
+            self.carry_mode = False
             self.estop_torque_off = False
             reason = 'DRIVE granted (arm STOWED + gripper_empty)'
             self._audit_locked(
@@ -766,6 +933,7 @@ class SafetySupervisorCore:
             )
 
         self.mode = MODE_MANIPULATE
+        self.carry_mode = False
         self.estop_torque_off = False
         reason = (
             'MANIPULATE granted via bench_arm_on_charger override'
@@ -829,6 +997,7 @@ class SafetySupervisorCore:
                 'estop_active': self.mode == MODE_ESTOP,
                 'estop_torque_off': self.estop_torque_off,
                 'lease_ttl_ms': self.lease_ttl_ms,
+                'carry_mode': bool(self.carry_mode and self.mode == MODE_DRIVE),
             }
 
 
@@ -993,6 +1162,8 @@ class MockArmCore:
         *,
         stow_joint_tol_rad: float = DEFAULT_STOW_TOL_RAD,
         stow_joint_targets: Sequence[float] = DEFAULT_STOW_TARGETS,
+        carry_joint_tol_rad: float = DEFAULT_CARRY_TOL_RAD,
+        carry_joint_targets: Sequence[float] = DEFAULT_CARRY_TARGETS,
         lease_ttl_ms: int = DEFAULT_LEASE_TTL_MS,
         mono_clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -1000,13 +1171,17 @@ class MockArmCore:
         self._mono = mono_clock
         self.stow_joint_tol_rad = float(stow_joint_tol_rad)
         self.stow_joint_targets = tuple(float(x) for x in stow_joint_targets)
+        self.carry_joint_tol_rad = float(carry_joint_tol_rad)
+        self.carry_joint_targets = tuple(float(x) for x in carry_joint_targets)
         self.lease_ttl_ms = int(lease_ttl_ms)
 
         self.active_boot_id: str = ''
         self.last_seq: int = 0
         self.last_valid_lease_mono: Optional[float] = None
+        self.carry_mode: bool = False
         self.arm_state: int = STATE_STOWED
         self.gripper_empty: bool = True
+        self.drop_detected: bool = False
         self.joint_positions: list[float] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         self.estop_latched: bool = False
         self.fault_code: int = FAULT_NONE
@@ -1024,6 +1199,7 @@ class MockArmCore:
         estop_active: bool,
         estop_torque_off: bool,
         lease_ttl_ms: Optional[int] = None,
+        carry_mode: bool = False,
         now_mono: Optional[float] = None,
     ) -> tuple[bool, str]:
         del mono_ns  # explicitly ignore sender timestamp for cross-host immunity
@@ -1044,6 +1220,7 @@ class MockArmCore:
                 self.last_seq = s
 
             self.last_valid_lease_mono = now
+            self.carry_mode = bool(carry_mode)
             if lease_ttl_ms is not None and int(lease_ttl_ms) > 0:
                 self.lease_ttl_ms = int(lease_ttl_ms)
 
@@ -1111,6 +1288,22 @@ class MockArmCore:
             else:
                 self.arm_state = STATE_HOLD
 
+    def set_drop_detected(self, detected: bool) -> None:
+        with self._lock:
+            self.drop_detected = bool(detected)
+            if self.drop_detected and self.arm_state == STATE_MOVING:
+                self.arm_state = STATE_HOLD
+
+    def _is_carry_ready_locked(self) -> bool:
+        if self.gripper_empty or self.drop_detected or len(self.joint_positions) != 6:
+            return False
+        if self.fault_code in SEVERE_TORQUE_OFF_FAULTS:
+            return False
+        return all(
+            math.isfinite(p) and abs(p - t) <= self.carry_joint_tol_rad
+            for p, t in zip(self.joint_positions, self.carry_joint_targets)
+        )
+
     def build_status(self, now_mono: Optional[float] = None) -> dict[str, Any]:
         now = self._mono() if now_mono is None else float(now_mono)
         with self._lock:
@@ -1124,4 +1317,6 @@ class MockArmCore:
                 'joint_positions': list(self.joint_positions),
                 'fault_code': self.fault_code,
                 'fault_reason': self.fault_reason,
+                'carry_ready': self._is_carry_ready_locked(),
+                'drop_detected': self.drop_detected,
             }

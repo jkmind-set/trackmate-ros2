@@ -57,6 +57,7 @@ class MockArmNode(Node):
             estop_active=bool(msg.estop_active),
             estop_torque_off=bool(msg.estop_torque_off),
             lease_ttl_ms=int(msg.lease_ttl_ms),
+            carry_mode=bool(msg.carry_mode),
         )
         if not ok:
             self.get_logger().warn(f'Rejected SafetyLease: {reason}')
@@ -75,6 +76,8 @@ class MockArmNode(Node):
         msg.joint_positions = [float(x) for x in data['joint_positions']]
         msg.fault_code = int(data['fault_code'])
         msg.fault_reason = str(data['fault_reason'])
+        msg.carry_ready = bool(data.get('carry_ready', False))
+        msg.drop_detected = bool(data.get('drop_detected', False))
         self.status_pub.publish(msg)
 
 
