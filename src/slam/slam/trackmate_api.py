@@ -30,7 +30,7 @@ import threading
 import time
 import urllib.parse
 import zlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 import rclpy
@@ -104,6 +104,11 @@ try:
         plan_room_transit_waypoints,
     )
     from slam.system_metrics import read_system_metrics
+    from slam.http_server_utils import (
+        IdempotencyCache,
+        TrackMateThreadingHTTPServer,
+        write_http_response,
+    )
     from slam.wifi_heatmap_logger import (
         DEFAULT_CSV_PATH as DEFAULT_WIFI_CSV_PATH,
         DEFAULT_WIFI_IFACE,
@@ -167,6 +172,11 @@ except ImportError:  # pragma: no cover
         plan_room_transit_waypoints,
     )
     from system_metrics import read_system_metrics  # type: ignore
+    from http_server_utils import (  # type: ignore
+        IdempotencyCache,
+        TrackMateThreadingHTTPServer,
+        write_http_response,
+    )
     from wifi_heatmap_logger import (  # type: ignore
         DEFAULT_CSV_PATH as DEFAULT_WIFI_CSV_PATH,
         DEFAULT_WIFI_IFACE,
@@ -407,6 +417,7 @@ class TrackMateApiNode(Node):
         self.base_frame = str(self.get_parameter('base_frame').value)
 
         self._lock = threading.RLock()
+        self._go_idempotency = IdempotencyCache(ttl_sec=30.0, max_entries=256)
 
         # Load rooms, doorways, and pre-render map PNG once at startup
         self.frame_id = 'map'
@@ -1364,6 +1375,8 @@ class TrackMateApiNode(Node):
 
     def get_status_payload(self) -> dict[str, Any]:
         now = time.monotonic()
+        # Sample host procfs/sysfs/statvfs metrics outside self._lock so slow I/O never stalls ROS callbacks or HTTP control requests.
+        sys_metrics = read_system_metrics()
         with self._lock:
             # Decay transient arrived/failed/stopped/localized/low_confidence states back to idle after 12s
             if self.nav_state in ('arrived', 'failed', 'stopped', 'localized', 'low_confidence') and (now - self._state_changed_at) > 12.0:
@@ -1497,7 +1510,7 @@ class TrackMateApiNode(Node):
                 'mood': mood,
                 'status_text': status_text,
                 'map_meta': self.map_meta,
-                'system': read_system_metrics(),
+                'system': sys_metrics,
                 'timestamp': time.time(),
             }
 
@@ -1572,11 +1585,23 @@ class TrackMateApiNode(Node):
                 }
         return None
 
-    def go_to_room(self, room_raw: str, *, unplugged_confirmed: bool = False) -> tuple[int, dict[str, Any]]:
+    def go_to_room(
+        self,
+        room_raw: str,
+        *,
+        unplugged_confirmed: bool = False,
+        idempotency_key: str | None = None,
+        auth_role: str = 'master',
+    ) -> tuple[int, dict[str, Any]]:
         key = room_raw.strip().lower()
         key = self.aliases.get(key, key)
         if key not in self.rooms:
             return 404, {'ok': False, 'error': f"Unknown room '{room_raw}'", 'rooms': sorted(self.rooms.keys())}
+
+        idem_scope = f'{auth_role}:go:{key}'
+        cached_go = self._go_idempotency.get(idem_scope, idempotency_key)
+        if cached_go is not None:
+            return cached_go
 
         blocked = self._check_drive_charger_guard(unplugged_confirmed=unplugged_confirmed)
         if blocked is not None:
@@ -1631,12 +1656,14 @@ class TrackMateApiNode(Node):
         self.get_logger().info(
             f"HTTP API: Sending TrackMate to '{key}' via {len(waypoints)} waypoint(s) [seq={seq}]"
         )
-        return 202, {
+        resp_payload = {
             'ok': True,
             'room': key,
             'waypoints': len(waypoints),
             'message': f"Heading to {key.replace('_', ' ').title()}",
         }
+        self._go_idempotency.put(idem_scope, idempotency_key, 202, resp_payload)
+        return 202, resp_payload
 
     def _dispatch_nav_waypoint(
         self, wp: Any, room_key: str, seq: int, idx: int, total: int
@@ -2220,33 +2247,24 @@ class TrackMateApiNode(Node):
 
     # ---------- HTTP Server ----------
 
-    def _create_http_server(self) -> ThreadingHTTPServer:
+    def _create_http_server(self) -> TrackMateThreadingHTTPServer:
         node = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            timeout = 10.0
+
             def log_message(self, fmt: str, *args: Any) -> None:  # silence noisy per-poll logs
                 return
 
             def _send_json(self, code: int, payload: dict[str, Any]) -> None:
                 body = json.dumps(payload).encode('utf-8')
-                self.send_response(code)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(body)))
-                self.send_header('Connection', 'close')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Cache-Control', 'no-store')
-                self.end_headers()
-                self.wfile.write(body)
+                self._headers_sent = True
+                write_http_response(self, code, 'application/json', body, cache_control='no-store')
 
             def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
-                self.send_response(code)
-                self.send_header('Content-Type', content_type)
-                self.send_header('Content-Length', str(len(body)))
-                self.send_header('Connection', 'close')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Cache-Control', 'public, max-age=60')
-                self.end_headers()
-                self.wfile.write(body)
+                self._headers_sent = True
+                write_http_response(self, code, content_type, body, cache_control='public, max-age=60')
 
             def _authorize_post(self, path: str):
                 provided = extract_token_from_headers(
@@ -2263,13 +2281,39 @@ class TrackMateApiNode(Node):
                 return node.auth_policy.authorize_master(provided)
 
             def do_OPTIONS(self) -> None:
-                self.send_response(204)
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-                self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-TrackMate-Token')
-                self.end_headers()
+                self._headers_sent = False
+                try:
+                    self._headers_sent = True
+                    self.send_response(204)
+                    self.send_header('Content-Length', '0')
+                    self.send_header('Connection', 'close')
+                    self.send_header('Access-Control-Allow-Origin', '*')
+                    self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+                    self.send_header(
+                        'Access-Control-Allow-Headers',
+                        'Content-Type, Authorization, X-TrackMate-Token, Idempotency-Key, X-Idempotency-Key',
+                    )
+                    self.end_headers()
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                    return
+                except Exception as exc:
+                    node.get_logger().error(f'HTTP OPTIONS error on {self.path}: {exc}')
+                    if not self._headers_sent:
+                        self._send_json(500, {'ok': False, 'error': 'Internal server error'})
 
             def do_GET(self) -> None:
+                self._headers_sent = False
+                try:
+                    self._handle_get()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                    return
+                except Exception as exc:
+                    node.get_logger().error(f'HTTP GET error on {self.path}: {exc}')
+                    if not self._headers_sent:
+                        self._send_json(500, {'ok': False, 'error': 'Internal server error'})
+
+            def _handle_get(self) -> None:
                 parsed_url = urllib.parse.urlparse(self.path)
                 path = parsed_url.path.rstrip('/')
                 query = urllib.parse.parse_qs(parsed_url.query)
@@ -2340,6 +2384,17 @@ class TrackMateApiNode(Node):
                     self._send_json(404, {'ok': False, 'error': f'Not found: {path}'})
 
             def do_POST(self) -> None:
+                self._headers_sent = False
+                try:
+                    self._handle_post()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                    return
+                except Exception as exc:
+                    node.get_logger().error(f'HTTP POST error on {self.path}: {exc}')
+                    if not self._headers_sent:
+                        self._send_json(500, {'ok': False, 'error': 'Internal server error'})
+
+            def _handle_post(self) -> None:
                 parsed_url = urllib.parse.urlparse(self.path)
                 path = parsed_url.path.rstrip('/')
                 query = urllib.parse.parse_qs(parsed_url.query)
@@ -2373,7 +2428,17 @@ class TrackMateApiNode(Node):
 
                 if path.startswith('/api/go/'):
                     room = urllib.parse.unquote(path[len('/api/go/'):])
-                    code, payload = node.go_to_room(room, unplugged_confirmed=unplugged_confirmed)
+                    idem_key = (
+                        self.headers.get('Idempotency-Key')
+                        or self.headers.get('X-Idempotency-Key')
+                        or ''
+                    ).strip() or None
+                    code, payload = node.go_to_room(
+                        room,
+                        unplugged_confirmed=unplugged_confirmed,
+                        idempotency_key=idem_key,
+                        auth_role=decision.role,
+                    )
                     self._send_json(code, payload)
                 elif path == '/api/unplug':
                     code, payload = node.confirm_unplugged()
@@ -2515,8 +2580,7 @@ class TrackMateApiNode(Node):
                 else:
                     self._send_json(404, {'ok': False, 'error': f'Not found: {path}'})
 
-        ThreadingHTTPServer.allow_reuse_address = True
-        return ThreadingHTTPServer((self.bind_host, self.port), Handler)
+        return TrackMateThreadingHTTPServer((self.bind_host, self.port), Handler)
 
     def _current_wifi_pose_sample(self) -> PoseSample | None:
         with self._lock:
