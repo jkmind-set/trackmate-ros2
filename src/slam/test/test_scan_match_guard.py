@@ -524,11 +524,16 @@ class ScanMatchGuardTests(unittest.TestCase):
         self.assertAlmostEqual(fp['desired_linear_vel'], 0.45, places=3)
         self.assertFalse(fp['allow_reversing'])
         self.assertTrue(fp['use_rotate_to_heading'])
-        self.assertAlmostEqual(fp['rotate_to_heading_angular_vel'], 0.80, places=3)
+        self.assertAlmostEqual(fp['rotate_to_heading_angular_vel'], 0.50, places=3)
+        self.assertAlmostEqual(fp['min_lookahead_dist'], 0.20, places=3)
+        self.assertAlmostEqual(fp['min_approach_linear_velocity'], 0.16, places=3)
+        self.assertTrue(fp['use_interpolation'])
         self.assertAlmostEqual(fp['inflation_cost_scaling_factor'], 4.0, places=3)
         self.assertGreaterEqual(fp['regulated_linear_scaling_min_speed'], 0.16)
         gc = cs['general_goal_checker']
-        self.assertAlmostEqual(gc['yaw_goal_tolerance'], 0.30, places=3)
+        self.assertAlmostEqual(gc['xy_goal_tolerance'], 0.28, places=3)
+        self.assertLess(fp['min_lookahead_dist'], gc['xy_goal_tolerance'])
+        self.assertAlmostEqual(gc['yaw_goal_tolerance'], 0.55, places=3)
 
         self.assertAlmostEqual(self.rooms['bedroom'].x, 0.1, places=3)
         self.assertAlmostEqual(self.rooms['bedroom'].y, 3.5, places=3)

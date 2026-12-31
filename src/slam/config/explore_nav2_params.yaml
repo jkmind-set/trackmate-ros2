@@ -245,8 +245,8 @@ velocity_smoother:
     feedback: "OPEN_LOOP"
     max_velocity: [0.45, 0.0, 0.90]
     min_velocity: [-0.20, 0.0, -0.90]
-    max_accel: [1.5, 0.0, 2.5]
-    max_decel: [-1.8, 0.0, -2.5]
+    max_accel: [1.5, 0.0, 3.5]
+    max_decel: [-1.8, 0.0, -3.5]
     odom_topic: odom
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]
