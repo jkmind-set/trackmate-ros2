@@ -175,16 +175,108 @@ if [ "${BRIEF}" -eq 0 ] && [ -n "${ETH_IP}" ]; then
     SNAP_BYTES="$(echo "${SNAP_INFO}" | awk '{print $2}')"
     SNAP_TIME="$(echo "${SNAP_INFO}" | awk '{print $3}')"
     if [ "${SNAP_CODE}" = "200" ] && [ "${SNAP_BYTES:-0}" -gt 5000 ]; then
-        ok "End-to-end Pi 5 :8080 snapshot: HTTP 200 (${SNAP_BYTES} bytes in ${SNAP_TIME}s)"
+        SNAP_SLOW="$(awk -v t="${SNAP_TIME:-0}" 'BEGIN{print (t > 1.0 ? 1 : 0)}')"
+        if [ "${SNAP_SLOW}" = "1" ]; then
+            warn "End-to-end Pi 5 :8080 snapshot slow: HTTP 200 (${SNAP_BYTES} bytes in ${SNAP_TIME}s > 1.0s)"
+        else
+            ok "End-to-end Pi 5 :8080 snapshot: HTTP 200 (${SNAP_BYTES} bytes in ${SNAP_TIME}s)"
+        fi
     else
         warn "End-to-end Pi 5 :8080 snapshot: HTTP ${SNAP_CODE} (${SNAP_BYTES} bytes)"
     fi
 fi
 
-# 6. Pending APT updates
+# 6. FastDDS Ethernet-Only & Anti-Flood Guard
+echo ""
+echo "[6] FastDDS Ethernet-Only & Anti-Flood Guard"
+ETH_IP_ONLY="${ETH_IP%%/*}"
+WIFI_IP_ONLY="$(ip -4 -o addr show dev "${WIFI_IF}" 2>/dev/null | awk '{print $4}' | head -n 1)"
+WIFI_IP_ONLY="${WIFI_IP_ONLY%%/*}"
+TS_IP_ONLY="$(ip -4 -o addr show dev tailscale0 2>/dev/null | awk '{print $4}' | head -n 1)"
+TS_IP_ONLY="${TS_IP_ONLY%%/*}"
+DDS_XML="/tmp/trackmate_fastdds_jetson.xml"
+
+if [ ! -r "${DDS_XML}" ]; then
+    fail "ANOMALY: Missing FastDDS runtime profile ${DDS_XML}"
+else
+    XML_OK=1
+    XML_ERR=""
+    grep -q '<useBuiltinTransports>false</useBuiltinTransports>' "${DDS_XML}" || { XML_OK=0; XML_ERR="${XML_ERR} useBuiltinTransports!=false"; }
+    grep -q '<address>127\.0\.0\.1</address>' "${DDS_XML}" || { XML_OK=0; XML_ERR="${XML_ERR} missing-loopback"; }
+    if [ -n "${ETH_IP_ONLY}" ] && ! grep -q "<address>${ETH_IP_ONLY}</address>" "${DDS_XML}"; then
+        XML_OK=0; XML_ERR="${XML_ERR} missing-eth(${ETH_IP_ONLY})"
+    fi
+    if [ -n "${WIFI_IP_ONLY}" ] && grep -q "<address>${WIFI_IP_ONLY}</address>" "${DDS_XML}"; then
+        XML_OK=0; XML_ERR="${XML_ERR} wifi-leaked(${WIFI_IP_ONLY})"
+    fi
+    if [ -n "${TS_IP_ONLY}" ] && grep -q "<address>${TS_IP_ONLY}</address>" "${DDS_XML}"; then
+        XML_OK=0; XML_ERR="${XML_ERR} tailscale-leaked(${TS_IP_ONLY})"
+    fi
+    if [ "${XML_OK}" -eq 1 ]; then
+        ok "FastDDS XML (${DDS_XML}): Ethernet-only whitelist verified"
+    else
+        fail "ANOMALY: FastDDS XML invalid (${XML_ERR# })"
+    fi
+fi
+
+SS_DDS="$(ss -una 2>/dev/null | awk '$4 ~ /:7400$/ {print $4}')"
+if echo "${SS_DDS}" | grep -q '^0\.0\.0\.0:7400$'; then
+    warn "ANOMALY: wildcard 0.0.0.0:7400 DDS socket detected (idle ros2 daemon or un-whitelisted node)"
+else
+    ok "No wildcard 0.0.0.0:7400 DDS sockets"
+fi
+if [ -n "${ETH_IP_ONLY}" ] && [ "$(systemctl is-active trackmate-jetson-aurora.service 2>/dev/null || echo inactive)" = "active" ]; then
+    if echo "${SS_DDS}" | grep -q "^${ETH_IP_ONLY}:7400$"; then
+        ok "Aurora DDS bound on Ethernet (${ETH_IP_ONLY}:7400)"
+    else
+        fail "ANOMALY: Missing expected DDS bind on ${ETH_IP_ONLY}:7400 while Aurora active"
+    fi
+fi
+
+SYSCTL_BIN="$(command -v sysctl 2>/dev/null || echo /sbin/sysctl)"
+if [ -x "${SYSCTL_BIN}" ]; then
+    RMEM="$("${SYSCTL_BIN}" -n net.core.rmem_max 2>/dev/null || echo 0)"
+    WMEM="$("${SYSCTL_BIN}" -n net.core.wmem_max 2>/dev/null || echo 0)"
+    IFRAG="$("${SYSCTL_BIN}" -n net.ipv4.ipfrag_high_thresh 2>/dev/null || echo 0)"
+    if [ "${RMEM:-0}" -ge 16777216 ] && [ "${WMEM:-0}" -ge 16777216 ] && [ "${IFRAG:-0}" -ge 16777216 ]; then
+        ok "Kernel UDP buffers: rmem_max=${RMEM} wmem_max=${WMEM} ipfrag_high_thresh=${IFRAG}"
+    else
+        warn "Kernel UDP buffers below 16MB (rmem_max=${RMEM} wmem_max=${WMEM} ipfrag_high_thresh=${IFRAG}) — apply 99-trackmate-dds.conf"
+    fi
+else
+    warn "sysctl not available to check UDP buffers"
+fi
+
+if_tx_bytes() {
+    awk -v dev="${1}:" '$1 == dev {print $10}' /proc/net/dev 2>/dev/null | head -n 1
+}
+
+if [ "${BRIEF}" -eq 0 ] && [ -n "${ETH_IP_ONLY}" ]; then
+    TX_ETH_B="$(if_tx_bytes enP8p1s0)"; TX_ETH_B="${TX_ETH_B:-0}"
+    TX_WIFI_B="$(if_tx_bytes "${WIFI_IF}")"; TX_WIFI_B="${TX_WIFI_B:-0}"
+    TX_TS_B="$(if_tx_bytes tailscale0)"; TX_TS_B="${TX_TS_B:-0}"
+    curl -sS --max-time 2 -o /dev/null "http://${PI5_ETH_IP}:8080/stream?topic=${RGB_TOPIC}&type=mjpeg&quality=70" 2>/dev/null || true
+    TX_ETH_A="$(if_tx_bytes enP8p1s0)"; TX_ETH_A="${TX_ETH_A:-0}"
+    TX_WIFI_A="$(if_tx_bytes "${WIFI_IF}")"; TX_WIFI_A="${TX_WIFI_A:-0}"
+    TX_TS_A="$(if_tx_bytes tailscale0)"; TX_TS_A="${TX_TS_A:-0}"
+
+    D_ETH_KB="$(( (TX_ETH_A - TX_ETH_B) / 1024 ))"
+    D_WIFI_KB="$(( (TX_WIFI_A - TX_WIFI_B) / 1024 ))"
+    D_TS_KB="$(( (TX_TS_A - TX_TS_B) / 1024 ))"
+
+    if [ "${D_WIFI_KB}" -gt 1024 ] || [ "${D_TS_KB}" -gt 1024 ]; then
+        fail "ANOMALY: FastDDS flood on Wi-Fi/Tailscale during 2s stream (${WIFI_IF}=+${D_WIFI_KB}KB, tailscale0=+${D_TS_KB}KB, enP8p1s0=+${D_ETH_KB}KB)"
+    elif [ "${D_WIFI_KB}" -gt 256 ] || [ "${D_TS_KB}" -gt 256 ]; then
+        warn "Elevated Wi-Fi/Tailscale TX during 2s stream (${WIFI_IF}=+${D_WIFI_KB}KB, tailscale0=+${D_TS_KB}KB, enP8p1s0=+${D_ETH_KB}KB)"
+    else
+        ok "No DDS flood during 2s stream (enP8p1s0=+${D_ETH_KB}KB, ${WIFI_IF}=+${D_WIFI_KB}KB, tailscale0=+${D_TS_KB}KB)"
+    fi
+fi
+
+# 7. Pending APT updates
 if [ "${BRIEF}" -eq 0 ]; then
     echo ""
-    echo "[6] OS Packages"
+    echo "[7] OS Packages"
     UPG="$(apt list --upgradable 2>/dev/null | grep -v '^Listing' | wc -l)"
     ok "APT upgradable packages: ${UPG}"
 fi

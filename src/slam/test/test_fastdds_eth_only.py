@@ -1,6 +1,7 @@
 """Regression tests for TrackMate FastDDS Ethernet-only templates, renderer, and sysctl."""
 
 import re
+import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -19,6 +20,8 @@ PI5_XML = REPO_ROOT / "src" / "slam" / "config" / "fastdds_eth_only.xml"
 JETSON_XML = REPO_ROOT / "deploy" / "jetson" / "fastdds_eth_only.xml"
 PI5_SYSCTL = REPO_ROOT / "deploy" / "pi5" / "99-trackmate-dds.conf"
 JETSON_SYSCTL = REPO_ROOT / "deploy" / "jetson" / "99-trackmate-dds.conf"
+PI5_HEALTH = REPO_ROOT / "deploy" / "pi5" / "trackmate-pi5-health.sh"
+JETSON_HEALTH = REPO_ROOT / "deploy" / "jetson" / "trackmate-jetson-health.sh"
 
 NS = {"f": "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"}
 PRIVATE_IPV4_RE = re.compile(r"\b(?:10\.\d{1,3}|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b")
@@ -152,3 +155,26 @@ def test_dds_sysctl_configs():
         assert vals["net.ipv4.ipfrag_high_thresh"] >= 16777216
     if not found:
         pytest.skip("deploy/ sysctl files not present in this environment")
+
+
+def test_health_scripts_fastdds_flood_checks():
+    found = False
+    required_tokens = ("0.0.0.0:7400", "rmem_max", "ipfrag_high_thresh", "ANOMALY")
+    for path in (PI5_HEALTH, JETSON_HEALTH):
+        if not path.exists():
+            continue
+        found = True
+        res = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+        assert res.returncode == 0, f"bash -n failed for {path}: {res.stderr}"
+        text = path.read_text(encoding="utf-8")
+        for tok in required_tokens:
+            assert tok in text, f"Missing {tok!r} in {path}"
+    if PI5_HEALTH.exists():
+        pi5_text = PI5_HEALTH.read_text(encoding="utf-8")
+        assert not PRIVATE_IPV4_RE.search(pi5_text), "Unexpected private IPv4 literal in Pi 5 health script"
+        assert "wlan0" in pi5_text and "tailscale0" in pi5_text
+    if JETSON_HEALTH.exists():
+        jet_text = JETSON_HEALTH.read_text(encoding="utf-8")
+        assert "wlP1p1s0" in jet_text and "tailscale0" in jet_text
+    if not found:
+        pytest.skip("deploy/ health scripts not present in this environment")
