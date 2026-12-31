@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 
 SGT_TZ = timezone(timedelta(hours=8))
 
-DANCE_MIN_CLEARANCE_M = 0.50
+DANCE_MIN_CLEARANCE_M = 0.30
 DANCE_MIN_BATTERY_PCT = 20
 QUIET_HOURS_START_HOUR = 22  # 22:00 SGT
 QUIET_HOURS_END_HOUR = 7     # 07:00 SGT

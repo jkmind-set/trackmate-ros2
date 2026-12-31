@@ -29,10 +29,10 @@ controller_server:
       min_vel_y: 0.0
       max_vel_x: 0.35
       max_vel_y: 0.0
-      max_vel_theta: 0.75
+      max_vel_theta: 0.90
       min_speed_xy: 0.0
       max_speed_xy: 0.35
-      min_speed_theta: 0.35
+      min_speed_theta: 0.20
       acc_lim_x: 1.2
       acc_lim_y: 0.0
       acc_lim_theta: 2.0
@@ -51,8 +51,8 @@ controller_server:
       short_circuit_trajectory_evaluation: True
       stateful: True
       critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
-      BaseObstacle.scale: 0.05
-      PathAlign.scale: 24.0
+      BaseObstacle.scale: 0.15
+      PathAlign.scale: 32.0
       PathAlign.forward_point_distance: 0.25
       GoalAlign.scale: 16.0
       GoalAlign.forward_point_distance: 0.15

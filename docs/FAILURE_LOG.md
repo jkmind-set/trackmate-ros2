@@ -38,3 +38,19 @@ Seeded record of confirmed field stalls/failures, root causes, fixes, and automa
   - `MapScanMatcher` preflight + `POST /api/localize` (**Find Me**) snaps pose when 360° LiDAR scan matches the map cleanly (`score >= 0.72`, `margin >= 0.08`).
   - `TrackMateMemoryStore.log_failure()` records `uncertainty`, `scan_min`, `sector_mins`, and `params_hash` on every aborted goal so high-uncertainty aborts are immediately visible in `GET /api/memory/failures` and surfaced in the voice memory digest.
 - **Regression Test**: `test_seeded_regression_doorway_pinch_and_amcl_uncertainty` in `src/slam/test/test_memory_store.py` and `test_preflight_refuses_pose_unverified_with_zero_motion_and_populates_nav_status` in `src/slam/test/test_scan_match_guard.py`.
+
+---
+
+## Case 4 — Wall-Hugging Corner Recoveries & Hallway Turn-in-Place Stall
+
+- **Symptom**: During the 6-room Wi-Fi survey tour, `Study → Hallway` crossed cleanly with `0` recoveries once on open floor `(1.60, 0.44)`, but:
+  - Starting from the Study charger corner `(2.64, 0.93)` trapped `GridBased` inside the static wall inflation ring (`#245`, `status=6`, `16` recoveries).
+  - `Hallway → Bedroom` (`#251–255`) spent `42 s` tripping `Failed to make progress` turning from East to North before `spin` freed it (`6` recoveries).
+  - `Bedroom → Hall` (`#260–264`), `Hall → Kitchen` (`#271–273`), and `Portico → Study` pinch `(-0.50, -1.20)` (`#286–289`) grazed walls at `0.126–0.228 m`, causing `4–5` recoveries each.
+- **Root Cause**:
+  1. `inflation_radius: 0.20` (only `4.5 cm` beyond `robot_radius: 0.155`), steep `cost_scaling_factor: 8.0`, and tiny `BaseObstacle.scale: 0.05` gave Nav2 almost no soft wall repulsion until right next to corners.
+  2. `FollowPath.min_speed_theta: 0.35` / `max_vel_theta: 0.75` and `PathAlign.scale: 24.0` hesitated during in-place 90°–180° turns with `min_vel_x: 0.0`.
+- **Fix**:
+  - `src/slam/config/explore_nav2_params.yaml` (`local_costmap` & `global_costmap`): `inflation_radius: 0.20 → 0.35`, `cost_scaling_factor: 8.0 → 4.0` (preserving `robot_radius: 0.155`).
+  - `src/slam/config/explore_dwb_params.yaml`: `min_speed_theta: 0.35 → 0.20`, `max_vel_theta: 0.75 → 0.90`, `BaseObstacle.scale: 0.05 → 0.15`, `PathAlign.scale: 24.0 → 32.0`.
+- **Regression Test**: `test_nav2_doorway_inflation_and_dwb_tuning_invariants` in `src/slam/test/test_scan_match_guard.py`.

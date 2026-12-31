@@ -91,8 +91,8 @@ def test_nav2_busy_blocks_drive():
 
 def test_lidar_clearance_halts_blocked_direction_but_allows_turn_in_place():
     guard = ManualDriveGuard()
-    # Obstacle 0.20 m ahead -> forward halted
-    fwd = guard.evaluate_command(0.10, 0.0, now=30.0, front_clearance_m=0.20, rear_clearance_m=1.2)
+    # Obstacle 0.16 m ahead (< 0.20 m) -> forward halted
+    fwd = guard.evaluate_command(0.10, 0.0, now=30.0, front_clearance_m=0.16, rear_clearance_m=1.2)
     assert not fwd.allowed
     assert fwd.status_code == 409
     assert fwd.payload['blocked_reason'] == 'obstacle_front'
@@ -100,27 +100,27 @@ def test_lidar_clearance_halts_blocked_direction_but_allows_turn_in_place():
     assert fwd.should_zero is True
 
     # Reverse still allowed when rear is clear
-    rev = guard.evaluate_command(-0.08, 0.0, now=30.1, front_clearance_m=0.20, rear_clearance_m=1.2)
+    rev = guard.evaluate_command(-0.08, 0.0, now=30.1, front_clearance_m=0.16, rear_clearance_m=1.2)
     assert rev.allowed
     assert rev.linear_x == -0.08
 
-    # Obstacle 0.18 m behind -> reverse halted
-    rev_blk = guard.evaluate_command(-0.08, 0.0, now=30.2, front_clearance_m=1.2, rear_clearance_m=0.18)
+    # Obstacle 0.16 m behind (< 0.20 m) -> reverse halted
+    rev_blk = guard.evaluate_command(-0.08, 0.0, now=30.2, front_clearance_m=1.2, rear_clearance_m=0.16)
     assert not rev_blk.allowed
     assert rev_blk.status_code == 409
     assert rev_blk.payload['blocked_reason'] == 'obstacle_rear'
 
     # Turning in place allowed even with close front/rear obstacles
-    turn = guard.evaluate_command(0.0, 0.25, now=30.3, front_clearance_m=0.18, rear_clearance_m=0.18)
+    turn = guard.evaluate_command(0.0, 0.25, now=30.3, front_clearance_m=0.16, rear_clearance_m=0.16)
     assert turn.allowed
     assert turn.angular_z == 0.25
 
     # Sector math check
     ranges = [float('inf')] * 360
-    ranges[0] = 0.22    # 0 deg (front)
+    ranges[0] = 0.16    # 0 deg (front)
     ranges[180] = 0.95  # 180 deg (rear)
     front_m, rear_m = compute_sector_clearances(ranges, 0.0, math.radians(1.0), 0.05, 8.0)
-    assert abs(front_m - 0.22) < 1e-6
+    assert abs(front_m - 0.16) < 1e-6
     assert abs(rear_m - 0.95) < 1e-6
     assert front_m < MIN_CLEARANCE_M
 
@@ -146,26 +146,26 @@ def test_deadman_expiry_and_explicit_stop():
 
 
 def test_speed_scaled_lidar_halt_thresholds():
-    assert required_clearance_m(0.05) == MIN_CLEARANCE_LOW_M == 0.28
-    assert required_clearance_m(0.15) == 0.28
-    assert abs(required_clearance_m(0.225) - 0.365) < 1e-4
-    assert required_clearance_m(0.30) == MIN_CLEARANCE_HIGH_M == 0.45
+    assert required_clearance_m(0.05) == MIN_CLEARANCE_LOW_M == 0.20
+    assert required_clearance_m(0.15) == 0.20
+    assert abs(required_clearance_m(0.225) - 0.25) < 1e-4
+    assert required_clearance_m(0.30) == MIN_CLEARANCE_HIGH_M == 0.30
 
     guard = ManualDriveGuard()
-    # At 0.15 m/s, 0.35 m clearance is ALLOWED (>= 0.28 m)
-    slow_ok = guard.evaluate_command(0.15, 0.0, now=50.0, front_clearance_m=0.35, rear_clearance_m=1.5)
+    # At 0.15 m/s, 0.24 m clearance is ALLOWED (>= 0.20 m)
+    slow_ok = guard.evaluate_command(0.15, 0.0, now=50.0, front_clearance_m=0.24, rear_clearance_m=1.5)
     assert slow_ok.allowed
 
-    # At 0.30 m/s, 0.35 m clearance is HALTED (< 0.45 m)
-    fast_halt = guard.evaluate_command(0.30, 0.0, now=50.1, front_clearance_m=0.35, rear_clearance_m=1.5)
+    # At 0.30 m/s, 0.24 m clearance is HALTED (< 0.30 m)
+    fast_halt = guard.evaluate_command(0.30, 0.0, now=50.1, front_clearance_m=0.24, rear_clearance_m=1.5)
     assert not fast_halt.allowed
     assert fast_halt.status_code == 409
     assert fast_halt.payload['blocked_reason'] == 'obstacle_front'
-    assert fast_halt.payload['required_clearance_m'] == 0.45
+    assert fast_halt.payload['required_clearance_m'] == 0.30
     assert fast_halt.should_zero is True
 
-    # At 0.30 m/s, 0.50 m clearance is ALLOWED (>= 0.45 m)
-    fast_ok = guard.evaluate_command(0.30, 0.0, now=50.2, front_clearance_m=0.50, rear_clearance_m=1.5)
+    # At 0.30 m/s, 0.35 m clearance is ALLOWED (>= 0.30 m)
+    fast_ok = guard.evaluate_command(0.30, 0.0, now=50.2, front_clearance_m=0.35, rear_clearance_m=1.5)
     assert fast_ok.allowed
 
 

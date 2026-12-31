@@ -14,8 +14,8 @@ from typing import Any, Iterable, Optional
 MAX_LINEAR_X = 0.30        # m/s (Normal 100% cap; Slow 50% = 0.15 m/s)
 MAX_ANGULAR_Z = 0.80       # rad/s (Normal 100% cap; Slow 50% = 0.40 rad/s)
 DEADMAN_TIMEOUT_SEC = 0.5  # zero velocity if no fresh POST arrives within 0.5 s
-MIN_CLEARANCE_LOW_M = 0.28   # halt clearance at <= 0.15 m/s
-MIN_CLEARANCE_HIGH_M = 0.45  # halt clearance scaled up to 0.45 m at 0.30 m/s
+MIN_CLEARANCE_LOW_M = 0.20   # halt clearance at <= 0.15 m/s (~6 cm physical bumper gap)
+MIN_CLEARANCE_HIGH_M = 0.30  # halt clearance scaled up to 0.30 m at 0.30 m/s
 CLEARANCE_LOW_SPEED = 0.15   # m/s where scaling begins
 MIN_CLEARANCE_M = MIN_CLEARANCE_LOW_M  # backwards-compatible alias
 SCAN_STALE_SEC = 2.0       # fail-closed for linear motion if LiDAR scan is stale
@@ -35,7 +35,7 @@ def required_clearance_m(
     low_speed: float = CLEARANCE_LOW_SPEED,
     high_speed: float = MAX_LINEAR_X,
 ) -> float:
-    """Speed-scaled LiDAR halt distance: 0.28 m at <=0.15 m/s, linearly up to 0.45 m at 0.30 m/s."""
+    """Speed-scaled LiDAR halt distance: 0.20 m at <=0.15 m/s, linearly up to 0.30 m at 0.30 m/s."""
     spd = abs(float(abs_linear_x))
     if spd <= low_speed or high_speed <= low_speed:
         return low_m

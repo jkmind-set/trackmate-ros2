@@ -499,13 +499,17 @@ class ScanMatchGuardTests(unittest.TestCase):
             params = nav2[cm_name][cm_name]['ros__parameters']
             self.assertAlmostEqual(params['robot_radius'], 0.155, places=3)
             infl = params['inflation_layer']
-            self.assertAlmostEqual(infl['inflation_radius'], 0.20, places=3)
+            self.assertAlmostEqual(infl['inflation_radius'], 0.35, places=3)
             self.assertGreater(infl['inflation_radius'], params['robot_radius'])
-            self.assertAlmostEqual(infl['cost_scaling_factor'], 8.0, places=3)
+            self.assertAlmostEqual(infl['cost_scaling_factor'], 4.0, places=3)
 
         with open(os.path.join(cfg_dir, 'explore_dwb_params.yaml'), 'r', encoding='utf-8') as f:
             dwb = yaml.safe_load(f)
         fp = dwb['controller_server']['ros__parameters']['FollowPath']
+        self.assertAlmostEqual(fp['min_speed_theta'], 0.20, places=3)
+        self.assertAlmostEqual(fp['max_vel_theta'], 0.90, places=3)
+        self.assertAlmostEqual(fp['BaseObstacle.scale'], 0.15, places=3)
+        self.assertAlmostEqual(fp['PathAlign.scale'], 32.0, places=3)
         self.assertAlmostEqual(fp['PathAlign.forward_point_distance'], 0.25, places=3)
         gc = dwb['controller_server']['ros__parameters']['general_goal_checker']
         self.assertAlmostEqual(gc['yaw_goal_tolerance'], 0.30, places=3)

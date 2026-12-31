@@ -110,8 +110,8 @@ def test_dance_guards_nav_busy_charging_battery_and_obstacle_clearance():
     assert d_low.allowed is False and d_low.status_code == 409
     assert d_low.payload['blocked_reason'] == 'low_battery'
 
-    # Obstacle < 0.5m in any sector -> 409
-    tight = {'front': 1.0, 'left': 0.42, 'right': 0.9, 'rear': 0.8}
+    # Obstacle < 0.30m in any sector -> 409
+    tight = {'front': 1.0, 'left': 0.25, 'right': 0.9, 'rear': 0.8}
     d_obs = evaluate_show_start(
         'christmas',
         role='master',
@@ -123,6 +123,18 @@ def test_dance_guards_nav_busy_charging_battery_and_obstacle_clearance():
     assert d_obs.allowed is False and d_obs.status_code == 409
     assert d_obs.payload['blocked_reason'] == 'obstacle_clearance'
     assert d_obs.payload['sector'] == 'left'
+
+    # 0.35m all-sector clearance (>= 0.30m) -> 200 ALLOWED
+    modest = {'front': 0.35, 'left': 0.35, 'right': 0.35, 'rear': 0.35}
+    d_modest = evaluate_show_start(
+        'christmas',
+        role='master',
+        dance=True,
+        battery_pct=80,
+        sector_mins=modest,
+        now_dt=_daytime_sgt(),
+    )
+    assert d_modest.allowed is True and d_modest.dance is True
 
     # All clear -> 200 ALLOWED
     d_ok = evaluate_show_start(
