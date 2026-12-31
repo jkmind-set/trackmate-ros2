@@ -108,6 +108,7 @@ try:
     from slam.system_metrics import read_system_metrics
     from slam.health_diagnostics import (
         build_pi5_health_report,
+        count_recent_failures,
         derive_peer_health_url,
         run_live_flood_probe,
     )
@@ -183,6 +184,7 @@ except ImportError:  # pragma: no cover
     from system_metrics import read_system_metrics  # type: ignore
     from health_diagnostics import (  # type: ignore
         build_pi5_health_report,
+        count_recent_failures,
         derive_peer_health_url,
         run_live_flood_probe,
     )
@@ -2667,7 +2669,10 @@ class TrackMateApiNode(Node):
         recent_failures_count = 0
         if self.memory is not None:
             try:
-                recent_failures_count = len(self.memory.get_failures(limit=20))
+                recent_failures_count = count_recent_failures(
+                    self.memory.get_failures(limit=50),
+                    max_age_sec=86400.0,
+                )
             except Exception:
                 recent_failures_count = 0
         ros_ctx['recent_failures_count'] = recent_failures_count

@@ -11,6 +11,7 @@ import pytest
 from slam.api_auth import ApiAuthPolicy
 from slam.health_diagnostics import (
     build_pi5_health_report,
+    count_recent_failures,
     derive_peer_health_url,
     inspect_dds_udp_sockets,
     inspect_fastdds_xml,
@@ -191,6 +192,38 @@ def test_build_pi5_health_report_healthy_and_jetson_offline(tmp_path: Path):
     )
     assert offline_rep["jetson"]["online"] is False
     assert offline_rep["counts"]["fail"] == 0
+
+    # Verify Jetson RPC RTT threshold (25 ms OK, 300 ms WARN)
+    for rtt_val, expected in ((25.0, "ok"), (300.0, "warn")):
+        rep_rtt = build_pi5_health_report(
+            ros_ctx,
+            jetson_base_url="http://198.51.100.2:8091",
+            xml_path=xml,
+            ip_fn=lambda i: {"eth0": "198.51.100.1", "wlan0": "203.0.113.5", "tailscale0": "198.18.0.1"}.get(i),
+            udp_fn=lambda port=7400, eth_ip=None: {"wildcard_count": 0, "eth_bound": True},
+            sysctl_fn=lambda: {"rmem_max": 16777216, "wmem_max": 16777216, "ipfrag_high_thresh": 16777216},
+            wifi_fn=lambda _: {"connected": True, "is_5ghz": True, "rssi_dbm": -53, "tx_bitrate": "292 MBit/s"},
+            snapshot_fn=lambda u, t: {"ok": True, "status_code": 200, "bytes": 70000, "latency_ms": 42.0},
+            json_fn=lambda u, t, _r=rtt_val: ({"online": True, "summary": {}, "fastdds": {}, "checks": []}, _r),
+        )
+        rtt_check = next(c for c in rep_rtt["jetson"]["checks"] if c["id"] == "jetson_eth_rtt")
+        assert rtt_check["status"] == expected
+
+
+def test_count_recent_failures():
+    now = 1_800_000_000.0
+    failures = [
+        {"ts": now - 60},                  # recent float
+        {"ts": now - 86400 - 10},          # expired float
+        {"ts": "2027-01-15T07:59:00Z"},    # check ISO parsing separately below
+    ]
+    assert count_recent_failures(failures[:2], max_age_sec=86400.0, now_ts=now) == 1
+    assert count_recent_failures(
+        [{"ts": "2026-12-31T14:00:00Z"}, {"ts": "2026-12-29T14:00:00Z"}],
+        max_age_sec=86400.0,
+        now_ts=1798726800.0,  # 2026-12-31T14:20:00Z
+    ) == 1
+    assert count_recent_failures([{"ts": "bad-ts"}, {}], now_ts=now) == 0
 
 
 def test_run_live_flood_probe_thresholds():

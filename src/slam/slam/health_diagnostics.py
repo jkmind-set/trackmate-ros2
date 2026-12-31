@@ -6,6 +6,7 @@ SSIDs, tokens, or hardcoded private IPs.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import ipaddress
 import json
 import os
@@ -35,6 +36,40 @@ FLOOD_FAIL_KB = 1024.0
 DROP_FAIL_COUNT = 50
 CRITICAL_WILDCARD_FAIL_COUNT = 3
 _DDS_NS = {"f": "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"}
+
+
+def count_recent_failures(
+    failures: list[dict[str, Any]],
+    *,
+    max_age_sec: float = 86400.0,
+    now_ts: Optional[float] = None,
+) -> int:
+    """Count failure records whose `ts` (epoch float/int or ISO string) is within `max_age_sec`."""
+    now = float(now_ts) if now_ts is not None else time.time()
+    cutoff = now - float(max_age_sec)
+    count = 0
+    for item in failures:
+        if not isinstance(item, dict):
+            continue
+        raw_ts = item.get("ts")
+        ts_val: Optional[float] = None
+        if isinstance(raw_ts, (int, float)):
+            ts_val = float(raw_ts)
+        elif isinstance(raw_ts, str) and raw_ts.strip():
+            s = raw_ts.strip()
+            try:
+                ts_val = float(s)
+            except ValueError:
+                try:
+                    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    ts_val = dt.timestamp()
+                except ValueError:
+                    ts_val = None
+        if ts_val is not None and ts_val >= cutoff:
+            count += 1
+    return count
 
 
 def derive_peer_health_url(
@@ -702,17 +737,17 @@ def build_pi5_health_report(
         val = f"{room} (±{pose_unc:.2f} m)" if isinstance(pose_unc, (int, float)) else str(room)
         checks.append(_check("pi5", "nav", "amcl_pose", "AMCL localization", "ok", val, "Localized"))
 
-    # Recent nav failures
+    # Recent nav failures (last 24h)
     recent_fail = int(ros_ctx.get("recent_failures_count") or 0)
     checks.append(
         _check(
             "pi5",
             "nav",
             "nav_failures",
-            "Recent nav failures",
+            "Nav failures (24h)",
             "warn" if recent_fail > 0 else "ok",
             str(recent_fail),
-            "Logged in memory DB" if recent_fail > 0 else "No recent stalls/halts",
+            "In last 24h" if recent_fail > 0 else "None in last 24h",
         )
     )
 
@@ -764,17 +799,17 @@ def build_pi5_health_report(
             jetson_eth_rtt_ms = j_rtt
             j_checks = list(j_data.get("checks") or [])
             if j_rtt is not None:
-                rtt_st = "ok" if j_rtt < 10.0 else "warn"
+                rtt_st = "ok" if j_rtt <= 250.0 else "warn"
                 j_checks.insert(
                     0,
                     _check(
                         "jetson",
                         "latency",
                         "jetson_eth_rtt",
-                        "Pi ↔ Jetson Ethernet RTT",
+                        "Pi ↔ Jetson Ethernet RPC",
                         rtt_st,
                         f"{j_rtt:.1f} ms",
-                        "Dedicated 1 Gbps link",
+                        "Dedicated 1 Gbps link (/health RPC)",
                     ),
                 )
             jetson_report = {
