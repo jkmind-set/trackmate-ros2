@@ -110,6 +110,7 @@ try:
         PoseSample,
         WifiSurveyLogger,
         collect_wifi_sample,
+        compute_tf_age_ms,
     )
     from slam.wifi_heatmap_plot import (
         load_wifi_csv_samples,
@@ -172,6 +173,7 @@ except ImportError:  # pragma: no cover
         PoseSample,
         WifiSurveyLogger,
         collect_wifi_sample,
+        compute_tf_age_ms,
     )
     from wifi_heatmap_plot import (  # type: ignore
         load_wifi_csv_samples,
@@ -2518,17 +2520,42 @@ class TrackMateApiNode(Node):
 
     def _current_wifi_pose_sample(self) -> PoseSample | None:
         with self._lock:
-            if not self.pose_known or self.pose_updated_at <= 0.0:
+            if not self.pose_known or self.pose_updated_at <= 0.0 or self.pose_uncertainty is None:
                 return None
             age_ms = max(0.0, (time.monotonic() - self.pose_updated_at) * 1000.0)
-            return PoseSample(
-                x=self.pose_x,
-                y=self.pose_y,
-                cov_x=self.pose_cov_x,
-                cov_y=self.pose_cov_y,
-                cov_yaw=self.pose_cov_yaw,
-                pose_age_ms=age_ms,
-            )
+            px, py = self.pose_x, self.pose_y
+            cov_x, cov_y, cov_yaw = self.pose_cov_x, self.pose_cov_y, self.pose_cov_yaw
+            tf_buf = self.tf_buffer
+
+        if age_ms > 500.0 and tf_buf is not None:
+            try:
+                tf = tf_buf.lookup_transform(self.map_frame, self.base_frame, rclpy.time.Time())
+                now_msg = self.get_clock().now().to_msg()
+                tf_age_ms = compute_tf_age_ms(
+                    tf.header.stamp.sec,
+                    tf.header.stamp.nanosec,
+                    now_msg.sec,
+                    now_msg.nanosec,
+                )
+                return PoseSample(
+                    x=float(tf.transform.translation.x),
+                    y=float(tf.transform.translation.y),
+                    cov_x=cov_x,
+                    cov_y=cov_y,
+                    cov_yaw=cov_yaw,
+                    pose_age_ms=tf_age_ms,
+                )
+            except Exception:
+                pass
+
+        return PoseSample(
+            x=px,
+            y=py,
+            cov_x=cov_x,
+            cov_y=cov_y,
+            cov_yaw=cov_yaw,
+            pose_age_ms=age_ms,
+        )
 
     def _wifi_survey_tick(self) -> None:
         if not (self.wifi_logger.active and self.wifi_logger.mode == 'continuous'):

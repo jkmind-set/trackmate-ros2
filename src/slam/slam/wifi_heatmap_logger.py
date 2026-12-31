@@ -86,6 +86,20 @@ class WifiRfSample:
     source: str = 'iw'
 
 
+def compute_tf_age_ms(
+    stamp_sec: int,
+    stamp_nanosec: int,
+    now_sec: int,
+    now_nanosec: int,
+) -> float:
+    """Compute non-negative age in ms between a ROS header stamp and current ROS clock."""
+    if int(stamp_sec) == 0 and int(stamp_nanosec) == 0:
+        return float('inf')
+    stamp_ns = int(stamp_sec) * 1_000_000_000 + int(stamp_nanosec)
+    now_ns = int(now_sec) * 1_000_000_000 + int(now_nanosec)
+    return max(0.0, (now_ns - stamp_ns) / 1_000_000.0)
+
+
 def freq_to_band_and_channel(freq_mhz: Optional[float]) -> tuple[str, Optional[int]]:
     """Map center frequency (MHz) to ('2.4GHz'|'5GHz'|'6GHz'|'', channel)."""
     if freq_mhz is None or not math.isfinite(freq_mhz) or freq_mhz <= 0:

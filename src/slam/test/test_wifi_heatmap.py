@@ -15,6 +15,7 @@ from slam.wifi_heatmap_logger import (
     PoseSample,
     WifiRfSample,
     WifiSurveyLogger,
+    compute_tf_age_ms,
     freq_to_band_and_channel,
     parse_iw_info,
     parse_iw_link,
@@ -247,3 +248,20 @@ def test_api_auth_policy_for_wifi_endpoints():
     empty = ApiAuthPolicy()
     assert empty.authorize_master('anything').status_code == 403
     assert empty.authorize_post('/api/wifi_survey/start', 'anything').status_code == 403
+
+
+def test_compute_tf_age_ms_gate_behavior(tmp_path: Path):
+    fresh_ms = compute_tf_age_ms(100, 200_000_000, 100, 280_000_000)
+    stale_ms = compute_tf_age_ms(100, 0, 100, 650_000_000)
+    zero_ms = compute_tf_age_ms(0, 0, 100, 0)
+    assert fresh_ms == pytest.approx(80.0)
+    assert stale_ms == pytest.approx(650.0)
+    assert zero_ms == float('inf')
+
+    logger = WifiSurveyLogger(str(tmp_path / 'tf_gate.csv'))
+    rf = WifiRfSample(rssi=-50.0, band='5GHz', bssid=SYNTH_BSSID, channel=36, freq_mhz=5180.0)
+    assert logger.record_sample(PoseSample(1.0, 2.0, 0.01, 0.01, 0.02, fresh_ms), rf).accepted is True
+    drop_stale = logger.record_sample(PoseSample(1.0, 2.0, 0.01, 0.01, 0.02, stale_ms), rf)
+    assert drop_stale.accepted is False and drop_stale.drop_reason == 'stale_pose'
+    drop_zero = logger.record_sample(PoseSample(1.0, 2.0, 0.01, 0.01, 0.02, zero_ms), rf)
+    assert drop_zero.accepted is False and drop_zero.drop_reason == 'stale_pose'
