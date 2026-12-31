@@ -104,6 +104,17 @@ try:
         plan_room_transit_waypoints,
     )
     from slam.system_metrics import read_system_metrics
+    from slam.wifi_heatmap_logger import (
+        DEFAULT_CSV_PATH as DEFAULT_WIFI_CSV_PATH,
+        DEFAULT_WIFI_IFACE,
+        PoseSample,
+        WifiSurveyLogger,
+        collect_wifi_sample,
+    )
+    from slam.wifi_heatmap_plot import (
+        load_wifi_csv_samples,
+        render_wifi_heatmap_overlay_png,
+    )
     from slam.scan_match_guard import (
         DEFAULT_FULL_HOUSE_MIN_MARGIN,
         DEFAULT_FULL_HOUSE_MIN_SCORE,
@@ -155,6 +166,17 @@ except ImportError:  # pragma: no cover
         plan_room_transit_waypoints,
     )
     from system_metrics import read_system_metrics  # type: ignore
+    from wifi_heatmap_logger import (  # type: ignore
+        DEFAULT_CSV_PATH as DEFAULT_WIFI_CSV_PATH,
+        DEFAULT_WIFI_IFACE,
+        PoseSample,
+        WifiSurveyLogger,
+        collect_wifi_sample,
+    )
+    from wifi_heatmap_plot import (  # type: ignore
+        load_wifi_csv_samples,
+        render_wifi_heatmap_overlay_png,
+    )
     from scan_match_guard import (  # type: ignore
         DEFAULT_FULL_HOUSE_MIN_MARGIN,
         DEFAULT_FULL_HOUSE_MIN_SCORE,
@@ -341,6 +363,8 @@ class TrackMateApiNode(Node):
         self.declare_parameter('memory_db_path', DEFAULT_MEMORY_DB_PATH)
         self.declare_parameter('safety_override_socket', '/home/ubuntu/.trackmate_state/safety_override.sock')
         self.declare_parameter('patrol_lights', False)
+        self.declare_parameter('wifi_survey_csv', DEFAULT_WIFI_CSV_PATH)
+        self.declare_parameter('wifi_iface', DEFAULT_WIFI_IFACE)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
 
@@ -412,6 +436,9 @@ class TrackMateApiNode(Node):
         self.pose_y: float = 0.0
         self.pose_yaw: float = 0.0
         self.pose_uncertainty: float | None = None
+        self.pose_cov_x: float = 0.0
+        self.pose_cov_y: float = 0.0
+        self.pose_cov_yaw: float = 0.0
         self.yaw_std: float | None = None
         self.pose_known: bool = False
         self.pose_updated_at: float = 0.0
@@ -490,6 +517,13 @@ class TrackMateApiNode(Node):
             os.path.join(slam_cfg_dir, 'explore_nav2_params.yaml'),
         ])
         self.create_timer(0.05, self._drive_deadman_tick)
+
+        # Manual Wi-Fi signal survey logger (disabled by default; manual start/stop only)
+        self.wifi_survey_csv = str(self.get_parameter('wifi_survey_csv').value).strip() or DEFAULT_WIFI_CSV_PATH
+        self.wifi_iface = str(self.get_parameter('wifi_iface').value).strip() or DEFAULT_WIFI_IFACE
+        self.wifi_logger = WifiSurveyLogger(csv_path=self.wifi_survey_csv)
+        self._wifi_heatmap_cache: tuple[tuple[int, int, str], bytes] | None = None
+        self.create_timer(1.0, self._wifi_survey_tick)
 
         # TF2 listener fallback (covers slam_toolbox mode where /amcl_pose isn't published)
         self.tf_buffer = None
@@ -818,6 +852,9 @@ class TrackMateApiNode(Node):
             self.pose_x = float(p.x)
             self.pose_y = float(p.y)
             self.pose_yaw = quaternion_to_yaw(q.z, q.w)
+            self.pose_cov_x = cov_x
+            self.pose_cov_y = cov_y
+            self.pose_cov_yaw = cov_yaw
             self.pose_uncertainty = math.sqrt(max(0.0, cov_x + cov_y))
             self.yaw_std = math.sqrt(max(0.0, cov_yaw))
             self.pose_known = True
@@ -2278,6 +2315,25 @@ class TrackMateApiNode(Node):
                         lim = 20
                     failures = node.memory.get_failures(limit=lim)
                     self._send_json(200, {'ok': True, 'count': len(failures), 'failures': failures})
+                elif path == '/api/wifi_survey/status':
+                    decision = self._authorize_master()
+                    if not decision.allowed:
+                        self._send_json(decision.status_code, {'ok': False, 'error': decision.error})
+                        return
+                    payload = {'ok': True}
+                    payload.update(node.wifi_logger.get_status())
+                    self._send_json(200, payload)
+                elif path == '/api/wifi_heatmap.png':
+                    decision = self._authorize_master()
+                    if not decision.allowed:
+                        self._send_json(decision.status_code, {'ok': False, 'error': decision.error})
+                        return
+                    band = (query.get('band') or [''])[0].strip() or None
+                    png_bytes = node.get_wifi_heatmap_png(band_filter=band)
+                    if png_bytes:
+                        self._send_bytes(200, 'image/png', png_bytes)
+                    else:
+                        self._send_json(404, {'ok': False, 'error': 'No Wi-Fi survey samples available'})
                 else:
                     self._send_json(404, {'ok': False, 'error': f'Not found: {path}'})
 
@@ -2406,6 +2462,40 @@ class TrackMateApiNode(Node):
                     else:
                         code, payload = node.send_safety_override(body_data, caller=f'trackmate_api:{decision.role}')
                         self._send_json(code, payload)
+                elif path == '/api/wifi_survey/start':
+                    if decision.role != 'master':
+                        self._send_json(403, {'ok': False, 'error': 'Forbidden: master token required'})
+                    else:
+                        mode = str(body_data.get('mode') or 'continuous').strip().lower()
+                        if mode == 'waypoint':
+                            try:
+                                n_samples = int(body_data.get('samples', 5))
+                            except (TypeError, ValueError):
+                                n_samples = 5
+                            res = node.record_wifi_waypoint(samples=n_samples)
+                            node.invalidate_wifi_heatmap_cache()
+                            payload = {
+                                'ok': bool(res.accepted),
+                                'accepted': bool(res.accepted),
+                                'drop_reason': res.drop_reason,
+                                'message': 'Waypoint recorded' if res.accepted else f'Waypoint dropped: {res.drop_reason}',
+                            }
+                            payload.update(node.wifi_logger.get_status())
+                            self._send_json(200 if res.accepted else 409, payload)
+                        else:
+                            node.wifi_logger.start('continuous')
+                            payload = {'ok': True, 'message': 'Manual Wi-Fi survey started'}
+                            payload.update(node.wifi_logger.get_status())
+                            self._send_json(200, payload)
+                elif path == '/api/wifi_survey/stop':
+                    if decision.role != 'master':
+                        self._send_json(403, {'ok': False, 'error': 'Forbidden: master token required'})
+                    else:
+                        node.wifi_logger.stop()
+                        node.invalidate_wifi_heatmap_cache()
+                        payload = {'ok': True, 'message': 'Manual Wi-Fi survey stopped'}
+                        payload.update(node.wifi_logger.get_status())
+                        self._send_json(200, payload)
                 elif path.startswith('/api/show/'):
                     show_name = urllib.parse.unquote(path[len('/api/show/'):]).strip().lower()
                     if show_name in ('off', 'stop'):
@@ -2425,6 +2515,62 @@ class TrackMateApiNode(Node):
 
         ThreadingHTTPServer.allow_reuse_address = True
         return ThreadingHTTPServer((self.bind_host, self.port), Handler)
+
+    def _current_wifi_pose_sample(self) -> PoseSample | None:
+        with self._lock:
+            if not self.pose_known or self.pose_updated_at <= 0.0:
+                return None
+            age_ms = max(0.0, (time.monotonic() - self.pose_updated_at) * 1000.0)
+            return PoseSample(
+                x=self.pose_x,
+                y=self.pose_y,
+                cov_x=self.pose_cov_x,
+                cov_y=self.pose_cov_y,
+                cov_yaw=self.pose_cov_yaw,
+                pose_age_ms=age_ms,
+            )
+
+    def _wifi_survey_tick(self) -> None:
+        if not (self.wifi_logger.active and self.wifi_logger.mode == 'continuous'):
+            return
+        pose = self._current_wifi_pose_sample()
+        rf = collect_wifi_sample(iface=self.wifi_iface)
+        self.wifi_logger.record_sample(pose, rf, mode='continuous')
+
+    def record_wifi_waypoint(self, *, samples: int = 5):
+        return self.wifi_logger.record_waypoint_average(
+            self._current_wifi_pose_sample,
+            lambda: collect_wifi_sample(iface=self.wifi_iface),
+            samples=samples,
+            interval_sec=0.2,
+        )
+
+    def invalidate_wifi_heatmap_cache(self) -> None:
+        with self._lock:
+            self._wifi_heatmap_cache = None
+
+    def get_wifi_heatmap_png(self, *, band_filter: str | None = None) -> bytes | None:
+        csv_path = self.wifi_logger.csv_path
+        if not csv_path or not os.path.isfile(csv_path):
+            return None
+        try:
+            st = os.stat(csv_path)
+            key = (int(st.st_mtime_ns), int(st.st_size), (band_filter or 'all').strip().lower())
+        except OSError:
+            return None
+        with self._lock:
+            if self._wifi_heatmap_cache is not None and self._wifi_heatmap_cache[0] == key:
+                return self._wifi_heatmap_cache[1]
+        samples = load_wifi_csv_samples(csv_path, band_filter=band_filter)
+        png_bytes, _stats = render_wifi_heatmap_overlay_png(
+            self.map_yaml,
+            samples,
+            band_filter=band_filter,
+        )
+        if png_bytes is not None:
+            with self._lock:
+                self._wifi_heatmap_cache = (key, png_bytes)
+        return png_bytes
 
     def send_safety_override(
         self,

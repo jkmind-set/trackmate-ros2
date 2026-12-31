@@ -34,6 +34,8 @@ setup(
             'cmd_vel_watchdog = slam.cmd_vel_watchdog:main',
             'rumi_cmd_vel_guard = slam.rumi_cmd_vel_guard:main',
             'rumi_room_nav_guard = slam.rumi_room_nav_guard:main',
+            'wifi_heatmap_logger = slam.wifi_heatmap_logger:main',
+            'wifi_heatmap_plot = slam.wifi_heatmap_plot:main',
         ],
     },
 )
