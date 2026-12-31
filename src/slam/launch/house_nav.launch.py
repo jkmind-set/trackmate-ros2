@@ -1,6 +1,15 @@
 import os
+import sys
 import yaml
 from ament_index_python.packages import get_package_share_directory
+
+try:
+    from slam.fastdds_profile import prepare_fastdds_profile
+except ImportError:
+    _slam_src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _slam_src not in sys.path:
+        sys.path.insert(0, _slam_src)
+    from slam.fastdds_profile import prepare_fastdds_profile
 
 from launch import LaunchDescription, LaunchService
 from launch.actions import (
@@ -86,6 +95,7 @@ def launch_setup(context):
     patrol_policy_yaml = os.path.join(slam_package_path, 'config/rumi_patrol_policy.yaml')
     nav2_params_file = os.path.join(slam_package_path, 'config/explore_nav2_params.yaml')
     dwb_params_file = os.path.join(slam_package_path, 'config/explore_dwb_params.yaml')
+    fastdds_profile = os.path.join(slam_package_path, 'config', 'fastdds_eth_only.xml')
 
     # Resolve initial AMCL pose: saved last pose (when start_room=auto) or named room from house_rooms.yaml
     last_pose_yaml = '/home/ubuntu/.trackmate_last_pose.yaml'
@@ -265,6 +275,21 @@ def launch_setup(context):
         }],
     )
 
+    env_actions = []
+    if os.path.isfile(fastdds_profile) and 'FASTRTPS_DEFAULT_PROFILES_FILE' not in os.environ:
+        rendered_profile = prepare_fastdds_profile(
+            fastdds_profile,
+            iface='eth0',
+            out_path='/tmp/trackmate_fastdds_pi5.xml',
+        )
+        # Set both in the launch process env (inherited by deferred TimerAction
+        # nodes outside GroupAction scope in ROS 2 Humble) and via LaunchActions.
+        os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'] = rendered_profile
+        os.environ['FASTDDS_DEFAULT_PROFILES_FILE'] = rendered_profile
+        env_actions.extend([
+            SetEnvironmentVariable('FASTRTPS_DEFAULT_PROFILES_FILE', rendered_profile),
+            SetEnvironmentVariable('FASTDDS_DEFAULT_PROFILES_FILE', rendered_profile),
+        ])
     group_actions = [
         SetEnvironmentVariable('RCUTILS_LOGGING_BUFFERED_STREAM', '1'),
         PushRosNamespace(robot_name),
@@ -401,7 +426,7 @@ def launch_setup(context):
 
     bringup_group = GroupAction(actions=group_actions)
 
-    return [
+    return env_actions + [
         DeclareLaunchArgument('map_name', default_value='house'),
         DeclareLaunchArgument('start_room', default_value='auto'),
         DeclareLaunchArgument('auto_localize', default_value='true'),

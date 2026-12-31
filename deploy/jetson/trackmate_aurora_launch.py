@@ -1,14 +1,95 @@
+import fcntl
+import ipaddress
+import os
+import socket
+import struct
+import tempfile
+
 from launch import LaunchDescription
+from launch.actions import SetEnvironmentVariable
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+_SIOCGIFADDR = 0x8915
+_ETH_PLACEHOLDER = "<!-- __ETH_ADDRESS__ -->"
+
+
+def _get_interface_ipv4(iface: str):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        ifreq = struct.pack("256s", iface.encode("utf-8")[:15])
+        res = fcntl.ioctl(sock.fileno(), _SIOCGIFADDR, ifreq)
+        return socket.inet_ntoa(res[20:24])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _prepare_fastdds_profile(template_path: str, iface: str = "enP8p1s0",
+                             out_path: str = "/tmp/trackmate_fastdds_jetson.xml") -> str:
+    with open(template_path, "r", encoding="utf-8") as fh:
+        template_xml = fh.read()
+
+    eth_ip = _get_interface_ipv4(iface)
+    valid_ip = None
+    if eth_ip:
+        try:
+            addr = ipaddress.IPv4Address(eth_ip)
+            if not addr.is_loopback and not addr.is_unspecified:
+                valid_ip = str(addr)
+        except ValueError:
+            valid_ip = None
+
+    if valid_ip:
+        rendered = template_xml.replace(_ETH_PLACEHOLDER, f"<address>{valid_ip}</address>")
+    else:
+        lines = [ln for ln in template_xml.splitlines() if _ETH_PLACEHOLDER not in ln]
+        rendered = "\n".join(lines) + ("\n" if template_xml.endswith("\n") else "")
+
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    fd, tmp_path = tempfile.mkstemp(prefix=".trackmate_dds_", suffix=".xml", dir=out_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return out_path
+
 
 def generate_launch_description():
-    return LaunchDescription([
+    actions = []
+    node_env = {}
+    fastdds_template = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "fastdds_eth_only.xml",
+    )
+    if os.path.isfile(fastdds_template) and "FASTRTPS_DEFAULT_PROFILES_FILE" not in os.environ:
+        rendered_profile = _prepare_fastdds_profile(
+            fastdds_template,
+            iface="enP8p1s0",
+            out_path="/tmp/trackmate_fastdds_jetson.xml",
+        )
+        node_env = {
+            "FASTRTPS_DEFAULT_PROFILES_FILE": rendered_profile,
+            "FASTDDS_DEFAULT_PROFILES_FILE": rendered_profile,
+        }
+        actions.extend([
+            SetEnvironmentVariable("FASTRTPS_DEFAULT_PROFILES_FILE", rendered_profile),
+            SetEnvironmentVariable("FASTDDS_DEFAULT_PROFILES_FILE", rendered_profile),
+        ])
+    actions.append(
         Node(
             package="deptrum-ros-driver-aurora930",
             executable="aurora930_node",
             namespace="aurora",
+            additional_env=node_env,
             parameters=[{
                 "rgb_enable": LaunchConfiguration("rgb_enable", default=True),
                 "ir_enable": LaunchConfiguration("ir_enable", default=True),
@@ -45,4 +126,5 @@ def generate_launch_description():
             ],
             output="screen",
         ),
-    ])
+    )
+    return LaunchDescription(actions)
