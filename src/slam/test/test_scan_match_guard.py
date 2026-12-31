@@ -502,17 +502,39 @@ class ScanMatchGuardTests(unittest.TestCase):
             self.assertAlmostEqual(infl['inflation_radius'], 0.35, places=3)
             self.assertGreater(infl['inflation_radius'], params['robot_radius'])
             self.assertAlmostEqual(infl['cost_scaling_factor'], 4.0, places=3)
+        self.assertAlmostEqual(
+            nav2['local_costmap']['local_costmap']['ros__parameters']['update_frequency'],
+            10.0,
+            places=3,
+        )
+        self.assertEqual(
+            nav2['velocity_smoother']['ros__parameters']['max_velocity'],
+            [0.45, 0.0, 0.90],
+        )
 
         with open(os.path.join(cfg_dir, 'explore_dwb_params.yaml'), 'r', encoding='utf-8') as f:
-            dwb = yaml.safe_load(f)
-        fp = dwb['controller_server']['ros__parameters']['FollowPath']
-        self.assertAlmostEqual(fp['min_speed_theta'], 0.20, places=3)
-        self.assertAlmostEqual(fp['max_vel_theta'], 0.90, places=3)
-        self.assertAlmostEqual(fp['BaseObstacle.scale'], 0.15, places=3)
-        self.assertAlmostEqual(fp['PathAlign.scale'], 32.0, places=3)
-        self.assertAlmostEqual(fp['PathAlign.forward_point_distance'], 0.25, places=3)
-        gc = dwb['controller_server']['ros__parameters']['general_goal_checker']
+            ctrl = yaml.safe_load(f)
+        cs = ctrl['controller_server']['ros__parameters']
+        self.assertAlmostEqual(cs['controller_frequency'], 15.0, places=3)
+        fp = cs['FollowPath']
+        self.assertEqual(
+            fp['plugin'],
+            'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController',
+        )
+        self.assertAlmostEqual(fp['desired_linear_vel'], 0.45, places=3)
+        self.assertFalse(fp['allow_reversing'])
+        self.assertTrue(fp['use_rotate_to_heading'])
+        self.assertAlmostEqual(fp['rotate_to_heading_angular_vel'], 0.80, places=3)
+        self.assertAlmostEqual(fp['inflation_cost_scaling_factor'], 4.0, places=3)
+        self.assertGreaterEqual(fp['regulated_linear_scaling_min_speed'], 0.16)
+        gc = cs['general_goal_checker']
         self.assertAlmostEqual(gc['yaw_goal_tolerance'], 0.30, places=3)
+
+        self.assertAlmostEqual(self.rooms['bedroom'].x, 0.1, places=3)
+        self.assertAlmostEqual(self.rooms['bedroom'].y, 3.5, places=3)
+        matcher = MapScanMatcher(MAP_YAML)
+        if matcher.ready:
+            self.assertTrue(matcher.is_free_world(self.rooms['bedroom'].x, self.rooms['bedroom'].y))
 
     def test_study_door_straight_crossing_waypoints_exit_enter_and_same_side(self):
         """Straight doorway transit: align perpendicular before crossing Study strip, direct when same side."""

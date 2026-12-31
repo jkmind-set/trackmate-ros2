@@ -10,7 +10,7 @@ rooms:
     description: Starting spot / central hallway (Pin A)
   bedroom:
     x: 0.1
-    y: 3.2
+    y: 3.5
     yaw: 0.0
     description: North bedroom (Pin B)
   study:

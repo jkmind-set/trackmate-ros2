@@ -180,18 +180,18 @@ class Controller(Node):
         self.pose_pub.publish(pose)
 
     def app_cmd_vel_callback(self, msg):
-        if msg.linear.x > 0.35:
-            msg.linear.x = 0.35
-        if msg.linear.x < -0.35:
-            msg.linear.x = -0.35
+        if msg.linear.x > 0.50:
+            msg.linear.x = 0.50
+        if msg.linear.x < -0.50:
+            msg.linear.x = -0.50
         if msg.linear.y > 0.2:
             msg.linear.y = 0.2
         if msg.linear.y < -0.2:
             msg.linear.y = -0.2
-        if msg.angular.z > 0.75:
-            msg.angular.z = 0.75
-        if msg.angular.z < -0.75:
-            msg.angular.z = -0.75
+        if msg.angular.z > 1.00:
+            msg.angular.z = 1.00
+        if msg.angular.z < -1.00:
+            msg.angular.z = -1.00
         # Proportional breakaway floor for MentorPi_Tank rubber treads (preserves curve radius on slow turns & backups)
         if self.machine_type == 'MentorPi_Tank':
             effort = max(abs(msg.linear.x) / 0.16, abs(msg.angular.z) / 0.35)

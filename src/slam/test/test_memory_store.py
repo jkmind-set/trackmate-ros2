@@ -132,10 +132,12 @@ def test_seeded_regression_doorway_pinch_and_amcl_uncertainty(tmp_path):
     """Regression suite covering Hall oscillation, doorway pinch wedge, and AMCL uncertainty abort."""
     slam_root = Path(__file__).resolve().parents[1]
 
-    # Case 1 & 2: DWB min_vel_x=0 and movement_time_allowance=10.0
-    dwb = yaml.safe_load((slam_root / 'config' / 'explore_dwb_params.yaml').read_text(encoding='utf-8'))
-    assert dwb['controller_server']['ros__parameters']['FollowPath']['min_vel_x'] == 0.0
-    assert dwb['controller_server']['ros__parameters']['progress_checker']['movement_time_allowance'] == 10.0
+    # Case 1 & 2: RPP allow_reversing=False and movement_time_allowance=10.0
+    ctrl = yaml.safe_load((slam_root / 'config' / 'explore_dwb_params.yaml').read_text(encoding='utf-8'))
+    fp = ctrl['controller_server']['ros__parameters']['FollowPath']
+    assert 'RegulatedPurePursuitController' in fp['plugin']
+    assert fp['allow_reversing'] is False
+    assert ctrl['controller_server']['ros__parameters']['progress_checker']['movement_time_allowance'] == 10.0
 
     # Case 2: Doorway pinch skips outside waypoint 1
     doorways = load_doorways_config(str(slam_root / 'maps' / 'house_rooms.yaml'))

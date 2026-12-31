@@ -171,9 +171,14 @@ def test_speed_scaled_lidar_halt_thresholds():
 
 def test_dwb_min_vel_x_zero_backup_intact_and_study_door_waypoints():
     slam_root = Path(__file__).resolve().parents[1]
-    dwb = yaml.safe_load((slam_root / 'config' / 'explore_dwb_params.yaml').read_text(encoding='utf-8'))
-    assert dwb['controller_server']['ros__parameters']['FollowPath']['min_vel_x'] == 0.0
-    assert dwb['controller_server']['ros__parameters']['progress_checker']['movement_time_allowance'] == 10.0
+    ctrl = yaml.safe_load((slam_root / 'config' / 'explore_dwb_params.yaml').read_text(encoding='utf-8'))
+    fp = ctrl['controller_server']['ros__parameters']['FollowPath']
+    assert fp['plugin'] == 'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController'
+    assert fp['allow_reversing'] is False
+    assert fp['use_rotate_to_heading'] is True
+    assert fp['rotate_to_heading_angular_vel'] >= 0.45
+    assert fp['desired_linear_vel'] == 0.45
+    assert ctrl['controller_server']['ros__parameters']['progress_checker']['movement_time_allowance'] == 10.0
 
     nav2 = yaml.safe_load((slam_root / 'config' / 'explore_nav2_params.yaml').read_text(encoding='utf-8'))
     assert 'backup' in nav2['behavior_server']['ros__parameters']['behavior_plugins']

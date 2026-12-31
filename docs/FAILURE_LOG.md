@@ -54,3 +54,19 @@ Seeded record of confirmed field stalls/failures, root causes, fixes, and automa
   - `src/slam/config/explore_nav2_params.yaml` (`local_costmap` & `global_costmap`): `inflation_radius: 0.20 → 0.35`, `cost_scaling_factor: 8.0 → 4.0` (preserving `robot_radius: 0.155`).
   - `src/slam/config/explore_dwb_params.yaml`: `min_speed_theta: 0.35 → 0.20`, `max_vel_theta: 0.75 → 0.90`, `BaseObstacle.scale: 0.05 → 0.15`, `PathAlign.scale: 24.0 → 32.0`.
 - **Regression Test**: `test_nav2_doorway_inflation_and_dwb_tuning_invariants` in `src/slam/test/test_scan_match_guard.py`.
+
+---
+
+## Case 5 — Track Stiction Turn Hesitation & Bedroom Doorway-Corner Pin
+
+- **Symptom**: Commanding `Study → Bedroom` hesitated ~10 s rotating in place at the Study start (`yaw` unchanged in open floor with `0.39–0.80 m` clearance). Departing Bedroom repeatedly triggered 5–9 recovery cycles because TrackMate parked at `(0.10–0.13, 2.97)` with only `0.11–0.16 m` clearance on the right/front.
+- **Root Cause**:
+  1. `FollowPath.min_speed_theta: 0.20` (introduced in `01957ce`) fell below the MentorPi_Tank rubber-track skid-steer breakaway torque (`~0.35–0.45 rad/s`), stalling in-place turns.
+  2. The `bedroom` pin (`x: 0.1, y: 3.2`) stopped 25 cm early on south approach at `(0.11, 2.97)`, only `0.141 m` from the `y=2.87` doorway corner, trapping departure inside the `0.35 m` inflation halo.
+  3. Downstream velocity caps (`velocity_smoother.max_velocity: [0.35, 0.0, 0.75]` and `odom_publisher_node.py` `app_cmd_vel_callback` `±0.35 / ±0.75`) also capped Nav2 cruise speed below Stage 2 targets.
+- **Fix**:
+  - Shifted `rooms.bedroom.y` from `3.2` → `3.5` in `src/slam/maps/house_rooms.yaml` (`0.552 m` center clearance, `0.412 m` clearance 25 cm south).
+  - Switched `FollowPath.plugin` in `src/slam/config/explore_dwb_params.yaml` to `nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController` (`controller_frequency: 15.0`, `desired_linear_vel: 0.45`, `use_rotate_to_heading: True`, `rotate_to_heading_angular_vel: 0.80`, `allow_reversing: False`, `regulated_linear_scaling_min_speed: 0.18`, `inflation_cost_scaling_factor: 4.0`, `approach_velocity_scaling_dist: 0.50`, keeping `movement_time_allowance: 10.0`).
+  - Updated `src/slam/config/explore_nav2_params.yaml`: `amcl.update_min_d: 0.10`, `local_costmap` `update_frequency: 10.0` / `publish_frequency: 5.0`, and `velocity_smoother` `max_velocity: [0.45, 0.0, 0.90]`, `min_velocity: [-0.20, 0.0, -0.90]`, `max_accel: [1.5, 0.0, 2.5]`, `max_decel: [-1.8, 0.0, -2.5]`.
+  - Raised `odom_publisher_node.py` `app_cmd_vel_callback` ceiling from `±0.35 / ±0.75` to `±0.50 / ±1.00` (keeping the proportional breakaway floor `0.16 / 0.35` and `drive_guard.py` / `rumi_cmd_vel_guard` caps unchanged).
+- **Regression Tests**: `test_dwb_min_vel_x_zero_backup_intact_and_study_door_waypoints` (`test_drive_guard.py`), `test_nav2_doorway_inflation_and_dwb_tuning_invariants` (`test_scan_match_guard.py`), and `test_seeded_regression_doorway_pinch_and_amcl_uncertainty` (`test_memory_store.py`).

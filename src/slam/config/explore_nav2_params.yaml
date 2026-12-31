@@ -32,7 +32,7 @@ amcl:
     tf_broadcast: true
     transform_tolerance: 1.0
     update_min_a: 0.08
-    update_min_d: 0.15
+    update_min_d: 0.10
     z_hit: 0.7
     z_max: 0.05
     z_rand: 0.2
@@ -117,8 +117,8 @@ bt_navigator_navigate_to_pose_rclcpp_node:
 local_costmap:
   local_costmap:
     ros__parameters:
-      update_frequency: 5.0
-      publish_frequency: 2.0
+      update_frequency: 10.0
+      publish_frequency: 5.0
       global_frame: odom
       robot_base_frame: base_footprint
       use_sim_time: False
@@ -243,10 +243,10 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [0.35, 0.0, 0.75]
-    min_velocity: [-0.20, 0.0, -0.75]
-    max_accel: [1.2, 0.0, 2.0]
-    max_decel: [-1.5, 0.0, -2.0]
+    max_velocity: [0.45, 0.0, 0.90]
+    min_velocity: [-0.20, 0.0, -0.90]
+    max_accel: [1.5, 0.0, 2.5]
+    max_decel: [-1.8, 0.0, -2.5]
     odom_topic: odom
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]
