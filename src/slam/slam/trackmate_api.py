@@ -74,7 +74,9 @@ try:
     from slam.charging_detector import (
         CHARGING_FLOAT_RAIL_MV,
         CHARGING_UNPLUG_OVERRIDE_SEC,
+        CONFIRMABLE_CHARGING_SOURCES,
         ChargingDetector,
+        DEFAULT_CHARGING_STATE_PATH,
     )
     from slam.drive_guard import (
         ManualDriveGuard,
@@ -142,7 +144,9 @@ except ImportError:  # pragma: no cover
     from charging_detector import (  # type: ignore
         CHARGING_FLOAT_RAIL_MV,
         CHARGING_UNPLUG_OVERRIDE_SEC,
+        CONFIRMABLE_CHARGING_SOURCES,
         ChargingDetector,
+        DEFAULT_CHARGING_STATE_PATH,
     )
     from drive_guard import (  # type: ignore
         ManualDriveGuard,
@@ -372,6 +376,7 @@ class TrackMateApiNode(Node):
         self.declare_parameter('api_guest_token', os.environ.get('TRACKMATE_GUEST_TOKEN', ''))
         self.declare_parameter('api_guest_token_file', DEFAULT_GUEST_TOKEN_FILE)
         self.declare_parameter('battery_stale_sec', DEFAULT_BATTERY_STALE_SEC)
+        self.declare_parameter('charging_state_path', DEFAULT_CHARGING_STATE_PATH)
         self.declare_parameter('memory_db_path', DEFAULT_MEMORY_DB_PATH)
         self.declare_parameter('safety_override_socket', '/home/ubuntu/.trackmate_state/safety_override.sock')
         self.declare_parameter('patrol_lights', False)
@@ -441,9 +446,14 @@ class TrackMateApiNode(Node):
         self.battery_mv: int | None = None
         self.battery_pct: int | None = None
         self.battery_updated_at: float = 0.0
-        self._charger = ChargingDetector()
-        self.charging: bool = False
-        self.charging_source: str | None = None
+        self.charging_state_path = str(self.get_parameter('charging_state_path').value).strip() or DEFAULT_CHARGING_STATE_PATH
+        self._charger = ChargingDetector(state_path=self.charging_state_path)
+        self.charging: bool = self._charger.charging
+        self.charging_source: str | None = self._charger.charging_source
+        if self.charging:
+            self.get_logger().info(
+                f'Restored persisted charger lock ({self.charging_source}, peak={self._charger.peak_mv:.0f} mV) from {self.charging_state_path}'
+            )
 
         self.pose_x: float = 0.0
         self.pose_y: float = 0.0
@@ -1393,9 +1403,6 @@ class TrackMateApiNode(Node):
             batt_mv = self.battery_mv if batt_fresh else None
             batt_pct = self.battery_pct if batt_fresh else None
             batt_stale = self.battery_mv is not None and not batt_fresh
-            if not batt_fresh:
-                self.charging = False
-                self.charging_source = None
             charging_now = bool(self.charging and batt_fresh)
             charging_source_now = self.charging_source if charging_now else None
             unplug_override_now = self._charger.unplug_override_active(now)
@@ -1556,22 +1563,28 @@ class TrackMateApiNode(Node):
                     'error': 'Cannot verify charger state (battery telemetry stale/unavailable). Refusing to drive.',
                 }
 
-            if self.charging and unplugged_confirmed and self.charging_source == 'float_rail':
+            if self.charging and unplugged_confirmed and self.charging_source in CONFIRMABLE_CHARGING_SOURCES:
+                prev_src = self.charging_source
                 ok, _ = self._charger.confirm_unplugged(now)
                 if ok:
                     self.charging = False
                     self.charging_source = None
                     self.get_logger().info(
-                        f'HTTP API: Cleared float_rail lock via explicit unplug confirmation (battery={batt_mv} mV)'
+                        f'HTTP API: Cleared {prev_src} lock via explicit unplug confirmation (battery={batt_mv} mV)'
                     )
 
             if self.charging:
                 src = self.charging_source
-                can_confirm = src == 'float_rail'
-                if can_confirm and batt_mv is not None:
+                can_confirm = src in CONFIRMABLE_CHARGING_SOURCES
+                if src == 'float_rail' and batt_mv is not None:
                     msg = (
                         f'Battery is at {batt_mv / 1000.0:.2f}V (>= {CHARGING_FLOAT_RAIL_MV / 1000.0:.2f}V float rail) — '
                         'TrackMate may be plugged into the charger. Unplug first, or confirm unplugged (POST /api/unplug).'
+                    )
+                elif src == 'persisted':
+                    msg = (
+                        'TrackMate was charging before restart — unplug first, '
+                        'or confirm unplugged (POST /api/unplug).'
                     )
                 else:
                     msg = 'TrackMate is currently plugged into the charger. Please unplug the charging cable before driving.'

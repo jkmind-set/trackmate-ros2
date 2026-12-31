@@ -1,8 +1,11 @@
-"""Unit tests for TrackMate voltage-based ChargingDetector (float rail & unplug override)."""
+"""Unit tests for TrackMate voltage-based ChargingDetector (CV taper, persistence & unplug override)."""
 
 from __future__ import annotations
 
+import os
+import stat
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -97,6 +100,121 @@ class ChargingDetectorTests(unittest.TestCase):
             det.update(25.0 + i, int(CHARGING_FLOAT_RAIL_MV) - 20, moving=False)
         self.assertFalse(det.charging)
         self.assertIsNone(det.charging_source)
+
+    def test_no_false_disconnect_on_slow_upper_cc_plateau_8050mv(self) -> None:
+        """Regression (Dec 31 18:52->18:54): flat/slowly rising plateau < 8180 mV stays locked."""
+        det = ChargingDetector()
+        # Establish cc_climb: 7990 -> 8040 mV over 75 s
+        for i in range(75):
+            mv = 7990 + int(i * 50 / 74)
+            det.update(100.0 + i, mv, moving=False)
+        self.assertTrue(det.charging)
+        self.assertEqual(det.charging_source, 'cc_climb')
+
+        # Hold flat / +2 mV over next 180 s at ~8050 mV (below 8180 mV rail)
+        for i in range(180):
+            mv = 8048 + (i % 3)
+            ev, _, _ = det.update(175.0 + i, mv, moving=False)
+            self.assertNotEqual(ev, 'disconnected')
+            self.assertTrue(det.charging)
+
+    def test_detects_slow_cv_taper_climb_8050_to_8123_and_blocks_confirm(self) -> None:
+        """Regression (Dec 31 18:54->19:01): +73 mV over 300 s triggers cv_taper lock."""
+        det = ChargingDetector()
+        # Climb gently (~14.6 mV/min — never triggers 40 mV/60s cc_climb, catches cv_taper)
+        for i in range(300):
+            mv = 8050 + int(i * 73 / 299)
+            det.update(10.0 + i, mv, moving=False)
+        self.assertTrue(det.charging)
+        self.assertIn(det.charging_source, ('cv_taper', 'cc_climb'))
+
+        # Verify pure cv_taper case (+24 mV over 150 s at 8060 mV)
+        det2 = ChargingDetector()
+        for i in range(150):
+            mv = 8060 + int(i * 24 / 149)
+            det2.update(10.0 + i, mv, moving=False)
+        self.assertTrue(det2.charging)
+        self.assertEqual(det2.charging_source, 'cv_taper')
+        ok, reason = det2.confirm_unplugged(now=165.0)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'active_charging:cv_taper')
+        self.assertTrue(det2.charging)
+
+    def test_unplugged_slow_drop_stays_false_and_clears_active_lock(self) -> None:
+        det = ChargingDetector()
+        for i in range(65):
+            det.update(10.0 + i, 8050 - int(i * 20 / 64), moving=False)
+        self.assertFalse(det.charging)
+
+        # If previously charging, sustained -20 mV drop over >= 50 s clears charging cleanly
+        det2 = ChargingDetector()
+        for i in range(75):
+            det2.update(10.0 + i, 7990 + int(i * 60 / 74), moving=False)
+        self.assertTrue(det2.charging)
+        for i in range(70):
+            det2.update(85.0 + i, 8050 - int(i * 25 / 69), moving=False)
+        self.assertFalse(det2.charging)
+        self.assertIsNone(det2.charging_source)
+
+    def test_restart_persistence_restores_lock_clears_on_drop_confirm_or_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = os.path.join(tmp, 'charging_state.json')
+            wall = [1798715000.0]
+
+            # 1. Detector A detects charging and persists chmod 0600 file
+            det_a = ChargingDetector(state_path=state_file, wall_clock=lambda: wall[0])
+            for i in range(75):
+                det_a.update(10.0 + i, 7990 + int(i * 60 / 74), moving=False)
+            self.assertTrue(det_a.charging)
+            self.assertTrue(os.path.isfile(state_file))
+            mode = stat.S_IMODE(os.stat(state_file).st_mode)
+            self.assertEqual(mode, 0o600)
+
+            # 2. Restart within 30 min -> restored as 'persisted'
+            wall[0] += 60.0
+            det_b = ChargingDetector(state_path=state_file, wall_clock=lambda: wall[0])
+            self.assertTrue(det_b.charging)
+            self.assertEqual(det_b.charging_source, 'persisted')
+            self.assertGreaterEqual(det_b.peak_mv, 8045.0)
+
+            # Still plugged in at 8055 mV -> remains locked
+            for i in range(10):
+                det_b.update(100.0 + i, 8055, moving=False)
+            self.assertTrue(det_b.charging)
+
+            # 3. Unplugged during restart (7970 mV, -80 mV drop) -> clears cleanly
+            det_c = ChargingDetector(state_path=state_file, wall_clock=lambda: wall[0])
+            self.assertTrue(det_c.charging)
+            for i in range(6):
+                det_c.update(200.0 + i, 7970, moving=False)
+            self.assertFalse(det_c.charging)
+
+            # Subsequent restart sees charging: false
+            det_d = ChargingDetector(state_path=state_file, wall_clock=lambda: wall[0])
+            self.assertFalse(det_d.charging)
+
+            # 4. Explicit confirm_unplugged clears persisted lock and writes false
+            det_e = ChargingDetector(state_path=state_file, wall_clock=lambda: wall[0])
+            for i in range(75):
+                det_e.update(10.0 + i, 7990 + int(i * 60 / 74), moving=False)
+            self.assertTrue(det_e.charging)
+            det_f = ChargingDetector(state_path=state_file, wall_clock=lambda: wall[0])
+            self.assertEqual(det_f.charging_source, 'persisted')
+            ok, reason = det_f.confirm_unplugged(now=50.0)
+            self.assertTrue(ok)
+            self.assertEqual(reason, 'ok')
+            self.assertFalse(det_f.charging)
+            det_g = ChargingDetector(state_path=state_file, wall_clock=lambda: wall[0])
+            self.assertFalse(det_g.charging)
+
+            # 5. Stale state file (> 30 min) is NOT restored
+            det_h = ChargingDetector(state_path=state_file, wall_clock=lambda: wall[0])
+            for i in range(75):
+                det_h.update(10.0 + i, 7990 + int(i * 60 / 74), moving=False)
+            self.assertTrue(det_h.charging)
+            wall[0] += 1801.0
+            det_stale = ChargingDetector(state_path=state_file, wall_clock=lambda: wall[0])
+            self.assertFalse(det_stale.charging)
 
 
 if __name__ == '__main__':
