@@ -173,11 +173,12 @@ def test_dwb_min_vel_x_zero_backup_intact_and_study_door_waypoints():
     slam_root = Path(__file__).resolve().parents[1]
     ctrl = yaml.safe_load((slam_root / 'config' / 'explore_dwb_params.yaml').read_text(encoding='utf-8'))
     fp = ctrl['controller_server']['ros__parameters']['FollowPath']
-    assert fp['plugin'] == 'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController'
-    assert fp['allow_reversing'] is False
-    assert fp['use_rotate_to_heading'] is True
-    assert fp['rotate_to_heading_angular_vel'] >= 0.45
-    assert fp['desired_linear_vel'] == 0.45
+    assert fp['plugin'] == 'dwb_core::DWBLocalPlanner'
+    assert fp['min_vel_x'] == 0.0
+    assert fp['max_vel_x'] == 0.45
+    assert fp['min_speed_xy'] == 0.16
+    assert fp['min_speed_theta'] == 0.55
+    assert fp['max_vel_theta'] == 0.95
     assert ctrl['controller_server']['ros__parameters']['progress_checker']['movement_time_allowance'] == 10.0
 
     nav2 = yaml.safe_load((slam_root / 'config' / 'explore_nav2_params.yaml').read_text(encoding='utf-8'))

@@ -509,31 +509,25 @@ class ScanMatchGuardTests(unittest.TestCase):
         )
         self.assertEqual(
             nav2['velocity_smoother']['ros__parameters']['max_velocity'],
-            [0.45, 0.0, 0.90],
+            [0.45, 0.0, 0.95],
         )
 
         with open(os.path.join(cfg_dir, 'explore_dwb_params.yaml'), 'r', encoding='utf-8') as f:
             ctrl = yaml.safe_load(f)
         cs = ctrl['controller_server']['ros__parameters']
-        self.assertAlmostEqual(cs['controller_frequency'], 15.0, places=3)
+        self.assertAlmostEqual(cs['controller_frequency'], 10.0, places=3)
         fp = cs['FollowPath']
-        self.assertEqual(
-            fp['plugin'],
-            'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController',
-        )
-        self.assertAlmostEqual(fp['desired_linear_vel'], 0.45, places=3)
-        self.assertFalse(fp['allow_reversing'])
-        self.assertTrue(fp['use_rotate_to_heading'])
-        self.assertAlmostEqual(fp['rotate_to_heading_angular_vel'], 0.50, places=3)
-        self.assertAlmostEqual(fp['min_lookahead_dist'], 0.20, places=3)
-        self.assertAlmostEqual(fp['min_approach_linear_velocity'], 0.16, places=3)
-        self.assertTrue(fp['use_interpolation'])
-        self.assertAlmostEqual(fp['inflation_cost_scaling_factor'], 4.0, places=3)
-        self.assertGreaterEqual(fp['regulated_linear_scaling_min_speed'], 0.16)
+        self.assertEqual(fp['plugin'], 'dwb_core::DWBLocalPlanner')
+        self.assertAlmostEqual(fp['min_vel_x'], 0.0, places=3)
+        self.assertAlmostEqual(fp['max_vel_x'], 0.45, places=3)
+        self.assertAlmostEqual(fp['min_speed_xy'], 0.16, places=3)
+        self.assertAlmostEqual(fp['min_speed_theta'], 0.55, places=3)
+        self.assertAlmostEqual(fp['max_vel_theta'], 0.95, places=3)
+        self.assertAlmostEqual(fp['BaseObstacle.scale'], 0.15, places=3)
+        self.assertAlmostEqual(fp['PathAlign.scale'], 32.0, places=3)
         gc = cs['general_goal_checker']
         self.assertAlmostEqual(gc['xy_goal_tolerance'], 0.28, places=3)
-        self.assertLess(fp['min_lookahead_dist'], gc['xy_goal_tolerance'])
-        self.assertAlmostEqual(gc['yaw_goal_tolerance'], 0.55, places=3)
+        self.assertAlmostEqual(gc['yaw_goal_tolerance'], 0.50, places=3)
 
         self.assertAlmostEqual(self.rooms['bedroom'].x, 0.1, places=3)
         self.assertAlmostEqual(self.rooms['bedroom'].y, 3.5, places=3)
