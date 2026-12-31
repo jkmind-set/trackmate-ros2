@@ -106,6 +106,11 @@ try:
         plan_room_transit_waypoints,
     )
     from slam.system_metrics import read_system_metrics
+    from slam.health_diagnostics import (
+        build_pi5_health_report,
+        derive_peer_health_url,
+        run_live_flood_probe,
+    )
     from slam.http_server_utils import (
         IdempotencyCache,
         TrackMateThreadingHTTPServer,
@@ -176,6 +181,11 @@ except ImportError:  # pragma: no cover
         plan_room_transit_waypoints,
     )
     from system_metrics import read_system_metrics  # type: ignore
+    from health_diagnostics import (  # type: ignore
+        build_pi5_health_report,
+        derive_peer_health_url,
+        run_live_flood_probe,
+    )
     from http_server_utils import (  # type: ignore
         IdempotencyCache,
         TrackMateThreadingHTTPServer,
@@ -522,6 +532,9 @@ class TrackMateApiNode(Node):
         # Manual joystick drive guard + 20 Hz dead-man watchdog (0.5 s expiry)
         self._drive_guard = ManualDriveGuard()
         self._latest_scan_at = 0.0
+        self._scan_times: collections.deque[float] = collections.deque(maxlen=25)
+        self._health_probe_lock = threading.Lock()
+        self._last_health_probe: dict[str, Any] | None = None
         self._joystick_session_active = False
         self._last_obstacle_fail_at = 0.0
         self._low_battery_logged = False
@@ -624,9 +637,11 @@ class TrackMateApiNode(Node):
         self._map_field = field
 
     def _scan_cb(self, msg: LaserScan) -> None:
+        now = time.monotonic()
         with self._lock:
             self._latest_scan = msg
-            self._latest_scan_at = time.monotonic()
+            self._latest_scan_at = now
+            self._scan_times.append(now)
 
     def _publish_drive_zero(self) -> None:
         zero = Twist()
@@ -2334,6 +2349,12 @@ class TrackMateApiNode(Node):
                     health = {'status': 'ok', 'app': 'trackmate_api'}
                     health.update(read_system_metrics())
                     self._send_json(200, health)
+                elif path == '/api/health/full':
+                    decision = self._authorize_master()
+                    if not decision.allowed:
+                        self._send_json(decision.status_code, {'ok': False, 'error': decision.error})
+                        return
+                    self._send_json(200, node.get_full_health_payload())
                 elif path == '/api/status':
                     self._send_json(200, node.get_status_payload())
                 elif path == '/api/rooms':
@@ -2576,6 +2597,12 @@ class TrackMateApiNode(Node):
                         payload = {'ok': True, 'message': 'Manual Wi-Fi survey stopped'}
                         payload.update(node.wifi_logger.get_status())
                         self._send_json(200, payload)
+                elif path == '/api/health/probe':
+                    if decision.role != 'master':
+                        self._send_json(403, {'ok': False, 'error': 'Forbidden: master token required'})
+                    else:
+                        code, payload = node.run_health_probe_payload()
+                        self._send_json(code, payload)
                 elif path.startswith('/api/show/'):
                     show_name = urllib.parse.unquote(path[len('/api/show/'):]).strip().lower()
                     if show_name in ('off', 'stop'):
@@ -2594,6 +2621,76 @@ class TrackMateApiNode(Node):
                     self._send_json(404, {'ok': False, 'error': f'Not found: {path}'})
 
         return TrackMateThreadingHTTPServer((self.bind_host, self.port), Handler)
+
+    def get_full_health_payload(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            batt_fresh = (
+                self.battery_mv is not None
+                and self.battery_updated_at > 0.0
+                and (now - self.battery_updated_at) <= self.battery_stale_sec
+            )
+            batt_mv = self.battery_mv if batt_fresh else None
+            batt_pct = self.battery_pct if batt_fresh else None
+            batt_stale = self.battery_mv is not None and not batt_fresh
+            charging_now = bool(self.charging and batt_fresh)
+            charging_src = self.charging_source if charging_now else None
+            low_batt = batt_pct is not None and batt_pct < LOW_BATTERY_PCT
+            scan_age = (now - self._latest_scan_at) if self._latest_scan_at > 0.0 else None
+            scan_hz: float | None = None
+            if len(self._scan_times) >= 2:
+                dt = self._scan_times[-1] - self._scan_times[0]
+                if dt > 0.0:
+                    scan_hz = round((len(self._scan_times) - 1) / dt, 1)
+            pose_confident = self.pose_known and (
+                self.pose_uncertainty is None
+                or self.pose_uncertainty <= MAX_CONFIDENT_POSE_UNCERTAINTY
+            )
+            room_id, _ = self._nearest_room(self.pose_x, self.pose_y) if pose_confident else (None, None)
+            ros_ctx: dict[str, Any] = {
+                'battery_mv': batt_mv,
+                'battery_pct': batt_pct,
+                'battery_stale': batt_stale,
+                'charging': charging_now,
+                'charging_source': charging_src,
+                'low_battery': low_batt,
+                'pose_known': self.pose_known,
+                'pose_uncertainty': self.pose_uncertainty,
+                'room': room_id or 'unknown',
+                'moving': self.localizing or self.nav_state in ('navigating', 'recovering') or self.exploring,
+                'nav_state': self.nav_state,
+                'scan_age_sec': scan_age,
+                'scan_hz': scan_hz,
+            }
+            last_probe = self._last_health_probe
+
+        recent_failures_count = 0
+        if self.memory is not None:
+            try:
+                recent_failures_count = len(self.memory.get_failures(limit=20))
+            except Exception:
+                recent_failures_count = 0
+        ros_ctx['recent_failures_count'] = recent_failures_count
+        ros_ctx['system'] = read_system_metrics()
+
+        jetson_url = derive_peer_health_url(iface='eth0', peer_last_octet=2, port=8091)
+        return build_pi5_health_report(
+            ros_ctx,
+            jetson_base_url=jetson_url,
+            last_probe=last_probe,
+        )
+
+    def run_health_probe_payload(self) -> tuple[int, dict[str, Any]]:
+        if not self._health_probe_lock.acquire(blocking=False):
+            return 409, {'ok': False, 'error': 'Flood probe already running'}
+        try:
+            jetson_url = derive_peer_health_url(iface='eth0', peer_last_octet=2, port=8091)
+            result = run_live_flood_probe(jetson_base_url=jetson_url, duration_sec=2.0)
+            with self._lock:
+                self._last_health_probe = result
+            return 200, result
+        finally:
+            self._health_probe_lock.release()
 
     def _current_wifi_pose_sample(self) -> PoseSample | None:
         with self._lock:

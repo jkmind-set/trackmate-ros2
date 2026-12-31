@@ -1,0 +1,17 @@
+[Unit]
+Description=TrackMate Jetson Read-Only Health Collector (Ethernet-Only :8091)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=johnk
+Group=johnk
+Restart=always
+RestartSec=5
+ExecStart=/usr/bin/python3 /home/johnk/aurora_ws/trackmate_jetson_healthd.py --iface enP8p1s0 --port 8091
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
