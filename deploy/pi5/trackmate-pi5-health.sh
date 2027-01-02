@@ -19,7 +19,7 @@ for arg in "$@"; do
 done
 
 RGB_TOPIC="/ascamera/camera_publisher/rgb0/image"
-DDS_XML="/tmp/trackmate_fastdds_pi5.xml"
+DDS_XML="/home/ubuntu/.trackmate_state/trackmate_fastdds_pi5.xml"
 SYSCTL_BIN="$(command -v sysctl 2>/dev/null || echo /sbin/sysctl)"
 IW_BIN="$(command -v iw 2>/dev/null || echo /sbin/iw)"
 

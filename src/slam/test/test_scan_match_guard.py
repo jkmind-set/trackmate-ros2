@@ -658,6 +658,100 @@ class ScanMatchGuardTests(unittest.TestCase):
         self.assertEqual(guard.state, 'cancelled')
         self.assertEqual(guard._pending_waypoints, [])
 
+    def test_saved_pose_symmetry_tie_break(self):
+        """Verified saved pose breaks low-margin symmetry ties when score >= min_score."""
+        sym_cand = ScanMatchResult(
+            x=2.84,
+            y=1.22,
+            yaw=-3.11,
+            score=0.784,
+            margin=0.007,
+            on_free_cell=True,
+            scope='room_scoped',
+        )
+        saved = (2.8629, 1.1544, 3.2812)  # ~0.07m & ~0.11rad wrap-around difference
+
+        # Accepted when saved pose is verified and agrees closely
+        ok, reason = evaluate_auto_localize_override(
+            candidate=sym_cand,
+            min_score=0.70,
+            min_margin=0.06,
+            saved_pose=saved,
+            saved_score=0.767,
+            saved_on_free_cell=True,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(reason, 'symmetry_tie_broken_by_saved_pose')
+
+        # Rejected if saved pose is > 0.60m away
+        ok_far, reason_far = evaluate_auto_localize_override(
+            candidate=sym_cand,
+            min_score=0.70,
+            min_margin=0.06,
+            saved_pose=(1.80, 1.15, 3.28),
+            saved_score=0.767,
+            saved_on_free_cell=True,
+        )
+        self.assertFalse(ok_far)
+        self.assertEqual(reason_far, 'scan_match_below_gate')
+
+        # Rejected if saved pose yaw differs by > 0.55 rad
+        ok_yaw, reason_yaw = evaluate_auto_localize_override(
+            candidate=sym_cand,
+            min_score=0.70,
+            min_margin=0.06,
+            saved_pose=(2.86, 1.15, 2.00),
+            saved_score=0.767,
+            saved_on_free_cell=True,
+        )
+        self.assertFalse(ok_yaw)
+        self.assertEqual(reason_yaw, 'scan_match_below_gate')
+
+        # Rejected if saved pose score < 0.65
+        ok_low_saved, reason_low_saved = evaluate_auto_localize_override(
+            candidate=sym_cand,
+            min_score=0.70,
+            min_margin=0.06,
+            saved_pose=saved,
+            saved_score=0.58,
+            saved_on_free_cell=True,
+        )
+        self.assertFalse(ok_low_saved)
+        self.assertEqual(reason_low_saved, 'scan_match_below_gate')
+
+        # Rejected if saved pose is not on a free cell
+        ok_blocked, reason_blocked = evaluate_auto_localize_override(
+            candidate=sym_cand,
+            min_score=0.70,
+            min_margin=0.06,
+            saved_pose=saved,
+            saved_score=0.767,
+            saved_on_free_cell=False,
+        )
+        self.assertFalse(ok_blocked)
+        self.assertEqual(reason_blocked, 'scan_match_below_gate')
+
+        # Rejected if candidate.score < min_score (even when saved pose matches!)
+        weak_cand = ScanMatchResult(
+            x=2.84,
+            y=1.22,
+            yaw=-3.11,
+            score=0.665,
+            margin=0.007,
+            on_free_cell=True,
+            scope='room_scoped',
+        )
+        ok_weak, reason_weak = evaluate_auto_localize_override(
+            candidate=weak_cand,
+            min_score=0.70,
+            min_margin=0.06,
+            saved_pose=saved,
+            saved_score=0.767,
+            saved_on_free_cell=True,
+        )
+        self.assertFalse(ok_weak)
+        self.assertEqual(reason_weak, 'scan_match_below_gate')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -23,7 +23,7 @@ ExecStartPre=-/usr/bin/docker exec -u ubuntu MentorPi /home/ubuntu/.stop_ros.sh
 ExecStartPre=/usr/bin/docker exec -u ubuntu MentorPi /bin/bash -c 'sleep 1; rm -f /dev/shm/fastrtps_* 2>/dev/null || true'
 
 # 4. Run frozen-map Nav2 + AMCL + instant LiDAR room discovery + trackmate_api in foreground
-ExecStart=/usr/bin/docker exec -u ubuntu -w /home/ubuntu/ros2_ws MentorPi /bin/bash -c 'source /home/ubuntu/ros2_ws/.robotrc >/dev/null 2>&1; if python3 -m slam.fastdds_profile --iface eth0 --out /tmp/trackmate_fastdds_pi5.xml >/dev/null; then export FASTRTPS_DEFAULT_PROFILES_FILE=/tmp/trackmate_fastdds_pi5.xml FASTDDS_DEFAULT_PROFILES_FILE=/tmp/trackmate_fastdds_pi5.xml; fi; exec ros2 launch slam house_nav.launch.py map_name:=house start_room:=auto auto_localize:=true enable_local_camera:=false'
+ExecStart=/usr/bin/docker exec -u ubuntu -w /home/ubuntu/ros2_ws MentorPi /bin/bash -c 'source /home/ubuntu/ros2_ws/.robotrc >/dev/null 2>&1; if python3 -m slam.fastdds_profile --iface eth0 --out /home/ubuntu/.trackmate_state/trackmate_fastdds_pi5.xml >/dev/null; then export FASTRTPS_DEFAULT_PROFILES_FILE=/home/ubuntu/.trackmate_state/trackmate_fastdds_pi5.xml FASTDDS_DEFAULT_PROFILES_FILE=/home/ubuntu/.trackmate_state/trackmate_fastdds_pi5.xml; fi; exec ros2 launch slam house_nav.launch.py map_name:=house start_room:=auto auto_localize:=true enable_local_camera:=false'
 
 # Cleanly tear down container ROS nodes when service stops
 ExecStop=-/usr/bin/docker exec -u ubuntu MentorPi /home/ubuntu/.stop_ros.sh

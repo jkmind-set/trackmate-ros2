@@ -1,4 +1,4 @@
-"""Runtime FastDDS Ethernet-only profile renderer (IP-free templates -> /tmp XML).
+"""Runtime FastDDS Ethernet-only profile renderer (IP-free templates -> persistent XML).
 
 FastDDS 2.6.x (ROS 2 Humble on Pi 5) requires dotted IPv4 addresses—not interface
 names—inside <interfaceWhiteList><address>. Resolving the active Ethernet IPv4
@@ -20,6 +20,7 @@ from typing import Optional, Sequence
 
 SIOCGIFADDR = 0x8915
 ETH_PLACEHOLDER = "<!-- __ETH_ADDRESS__ -->"
+DEFAULT_PI5_PROFILE_OUT = "/home/ubuntu/.trackmate_state/trackmate_fastdds_pi5.xml"
 
 
 def get_interface_ipv4(iface: str) -> Optional[str]:
@@ -63,7 +64,7 @@ def render_fastdds_profile(template_xml: str, eth_ipv4: Optional[str]) -> str:
 def prepare_fastdds_profile(
     template_path: str,
     iface: str = "eth0",
-    out_path: str = "/tmp/trackmate_fastdds_pi5.xml",
+    out_path: str = DEFAULT_PI5_PROFILE_OUT,
 ) -> str:
     """Render `template_path` with `iface`'s IPv4 atomically to `out_path`."""
     with open(template_path, "r", encoding="utf-8") as fh:
@@ -98,7 +99,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--template", default=default_template)
     parser.add_argument("--iface", default="eth0")
-    parser.add_argument("--out", default="/tmp/trackmate_fastdds_pi5.xml")
+    parser.add_argument("--out", default=DEFAULT_PI5_PROFILE_OUT)
     args = parser.parse_args(argv)
     print(prepare_fastdds_profile(args.template, iface=args.iface, out_path=args.out))
     return 0

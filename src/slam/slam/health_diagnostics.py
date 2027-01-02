@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover
     from fastdds_profile import get_interface_ipv4  # type: ignore
 
-DEFAULT_PI5_FASTDDS_XML = "/tmp/trackmate_fastdds_pi5.xml"
+DEFAULT_PI5_FASTDDS_XML = "/home/ubuntu/.trackmate_state/trackmate_fastdds_pi5.xml"
 DEFAULT_CAMERA_SNAPSHOT_URL = (
     "http://127.0.0.1:8080/snapshot?topic=/ascamera/camera_publisher/rgb0/image"
 )

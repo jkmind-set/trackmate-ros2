@@ -2102,6 +2102,31 @@ class TrackMateApiNode(Node):
             return None, False
         return float(res[0]), bool(res[1])
 
+    def _load_and_score_saved_pose(self) -> tuple[tuple[float, float, float] | None, float | None, bool]:
+        """Read last persisted pose YAML and score it against the live LiDAR scan (zero motion)."""
+        if not self.last_pose_yaml or not os.path.isfile(self.last_pose_yaml):
+            return None, None, False
+        with self._lock:
+            msg = self._latest_scan
+        if msg is None or self._scan_matcher is None or not self._scan_matcher.ready:
+            return None, None, False
+        try:
+            with open(self.last_pose_yaml, 'r', encoding='utf-8') as f:
+                data = yaml.safe_load(f) or {}
+            sx = float(data['x'])
+            sy = float(data['y'])
+            syaw = float(data['yaw'])
+            if not (math.isfinite(sx) and math.isfinite(sy) and math.isfinite(syaw)):
+                return None, None, False
+        except Exception:
+            return None, None, False
+        res = self._scan_matcher.score_pose_from_scan(
+            msg.angle_min, msg.angle_increment, msg.ranges, sx, sy, syaw
+        )
+        if res is None:
+            return (sx, sy, syaw), None, False
+        return (sx, sy, syaw), float(res[0]), bool(res[1])
+
     def _localize_worker(self, from_auto: bool = False) -> None:
         try:
             t0 = time.monotonic()
@@ -2111,6 +2136,13 @@ class TrackMateApiNode(Node):
             # Evaluate current/saved pose first so a weak match NEVER overrides a valid pose.
             cur_score, cur_free = self._score_current_pose_against_scan()
             cur_valid = bool(cur_free and cur_score is not None and cur_score >= DEFAULT_VERIFY_MIN_SCORE)
+            saved_pose, saved_score, saved_free = self._load_and_score_saved_pose()
+            saved_valid = bool(
+                saved_pose is not None
+                and saved_free
+                and saved_score is not None
+                and saved_score >= DEFAULT_VERIFY_MIN_SCORE
+            )
 
             with self._lock:
                 now = time.monotonic()
@@ -2130,14 +2162,45 @@ class TrackMateApiNode(Node):
                 )
                 if self._localize_cancel.is_set():
                     return
+                local_accepted = False
                 if local_match is not None and local_match[3] >= self.charger_min_scan_match_score:
+                    if local_match[4] >= 0.06:
+                        local_accepted = True
+                    else:
+                        local_cand = ScanMatchResult(
+                            x=local_match[0],
+                            y=local_match[1],
+                            yaw=local_match[2],
+                            score=local_match[3],
+                            margin=local_match[4],
+                            on_free_cell=(
+                                self._scan_matcher.is_free_world(local_match[0], local_match[1])
+                                if (self._scan_matcher is not None and self._scan_matcher.ready)
+                                else True
+                            ),
+                            scope='room_scoped',
+                        )
+                        local_accepted, _ = evaluate_auto_localize_override(
+                            candidate=local_cand,
+                            current_score=None,
+                            current_on_free_cell=False,
+                            min_score=self.charger_min_scan_match_score,
+                            min_margin=0.06,
+                            verify_min_score=DEFAULT_VERIFY_MIN_SCORE,
+                            saved_pose=saved_pose,
+                            saved_score=saved_score,
+                            saved_on_free_cell=saved_free,
+                        )
+                if local_accepted:
                     match = local_match
                     used_charger_prior = dock_room
                 else:
                     lscore = local_match[3] if local_match is not None else -1.0
+                    lmargin = local_match[4] if local_match is not None else -1.0
                     self.get_logger().warn(
                         f"Charger-room prior ('{dock_room}') scan-match below gate "
-                        f'(score={lscore:.3f} < {self.charger_min_scan_match_score:.2f}) — '
+                        f'(score={lscore:.3f} < {self.charger_min_scan_match_score:.2f} '
+                        f'or margin={lmargin:.3f} < 0.06) — '
                         'falling back to full-house scan-match'
                     )
 
@@ -2183,12 +2246,36 @@ class TrackMateApiNode(Node):
                 min_margin=min_mg,
                 verify_min_score=DEFAULT_VERIFY_MIN_SCORE,
                 min_improvement=DEFAULT_OVERRIDE_MIN_IMPROVEMENT,
+                saved_pose=saved_pose,
+                saved_score=saved_score,
+                saved_on_free_cell=saved_free,
             )
             if not accept:
                 if cur_valid and from_auto:
                     self.get_logger().info(
                         f'Auto-localize skipped override ({decision_reason}): keeping verified pose '
                         f'(cur_score={cur_score:.3f}, cand_score={score:.3f}, cand_margin={margin:.3f})'
+                    )
+                    return
+                if charging_now and saved_valid and saved_pose is not None and saved_score is not None:
+                    sx, sy, syaw = saved_pose
+                    self._publish_initial_pose(sx, sy, syaw)
+                    with self._lock:
+                        self.pose_x = sx
+                        self.pose_y = sy
+                        self.pose_yaw = syaw
+                        self.pose_uncertainty = round(max(0.05, 1.0 - saved_score), 3)
+                        self.yaw_std = 0.1
+                        self.pose_known = True
+                        self.pose_updated_at = time.monotonic()
+                        room_id, _ = self._nearest_room(sx, sy)
+                        self.nav_state = 'localized'
+                        self._state_changed_at = time.monotonic()
+                    self.get_logger().info(
+                        f'Scan-match rejected ({decision_reason}: score={score:.3f}, margin={margin:.3f}) '
+                        f'while charging — restored verified saved pose '
+                        f'room={room_id} pose=({sx:.2f}, {sy:.2f}, yaw={math.degrees(syaw):.0f}deg) '
+                        f'saved_score={saved_score:.3f}'
                     )
                     return
                 self._fallback_amcl_global_localization(
@@ -2215,7 +2302,7 @@ class TrackMateApiNode(Node):
             self._save_last_pose(force=True)
             prior_note = f" via charger-room prior ('{used_charger_prior}')" if used_charger_prior else ''
             self.get_logger().info(
-                f'LiDAR scan-match locked{prior_note} in {elapsed:.2f}s! '
+                f'LiDAR scan-match locked{prior_note} ({decision_reason}) in {elapsed:.2f}s! '
                 f'room={room_id} pose=({wx:.2f}, {wy:.2f}, yaw={math.degrees(wyaw):.0f}deg) '
                 f'score={score:.3f} margin={margin:.3f}'
             )

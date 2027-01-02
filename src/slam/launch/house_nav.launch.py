@@ -280,7 +280,7 @@ def launch_setup(context):
         rendered_profile = prepare_fastdds_profile(
             fastdds_profile,
             iface='eth0',
-            out_path='/tmp/trackmate_fastdds_pi5.xml',
+            out_path='/home/ubuntu/.trackmate_state/trackmate_fastdds_pi5.xml',
         )
         # Set both in the launch process env (inherited by deferred TimerAction
         # nodes outside GroupAction scope in ROS 2 Humble) and via LaunchActions.

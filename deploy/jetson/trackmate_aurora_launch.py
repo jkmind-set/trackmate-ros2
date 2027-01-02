@@ -27,7 +27,7 @@ def _get_interface_ipv4(iface: str):
 
 
 def _prepare_fastdds_profile(template_path: str, iface: str = "enP8p1s0",
-                             out_path: str = "/tmp/trackmate_fastdds_jetson.xml") -> str:
+                             out_path: str = "/home/johnk/aurora_ws/.trackmate_fastdds_jetson.xml") -> str:
     with open(template_path, "r", encoding="utf-8") as fh:
         template_xml = fh.read()
 
@@ -48,6 +48,7 @@ def _prepare_fastdds_profile(template_path: str, iface: str = "enP8p1s0",
         rendered = "\n".join(lines) + ("\n" if template_xml.endswith("\n") else "")
 
     out_dir = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(out_dir, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".trackmate_dds_", suffix=".xml", dir=out_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -74,7 +75,7 @@ def generate_launch_description():
         rendered_profile = _prepare_fastdds_profile(
             fastdds_template,
             iface="enP8p1s0",
-            out_path="/tmp/trackmate_fastdds_jetson.xml",
+            out_path="/home/johnk/aurora_ws/.trackmate_fastdds_jetson.xml",
         )
         node_env = {
             "FASTRTPS_DEFAULT_PROFILES_FILE": rendered_profile,

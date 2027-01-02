@@ -33,6 +33,12 @@ DEFAULT_FULL_HOUSE_MIN_MARGIN = 0.08
 DEFAULT_OVERRIDE_MIN_IMPROVEMENT = 0.08
 DEFAULT_ROOM_SCOPE_RADIUS_M = 2.0
 DEFAULT_MAX_POSE_UNCERTAINTY_M = 0.75
+DEFAULT_SAVED_POSE_TIEBREAK_POS_M = 0.60
+DEFAULT_SAVED_POSE_TIEBREAK_YAW_RAD = 0.55
+
+
+def _angle_diff(a: float, b: float) -> float:
+    return math.atan2(math.sin(a - b), math.cos(a - b))
 
 
 @dataclass(frozen=True)
@@ -86,11 +92,19 @@ def evaluate_auto_localize_override(
     min_margin: float = DEFAULT_FULL_HOUSE_MIN_MARGIN,
     verify_min_score: float = DEFAULT_VERIFY_MIN_SCORE,
     min_improvement: float = DEFAULT_OVERRIDE_MIN_IMPROVEMENT,
+    saved_pose: tuple[float, float, float] | None = None,
+    saved_score: float | None = None,
+    saved_on_free_cell: bool = False,
+    saved_pos_tol_m: float = DEFAULT_SAVED_POSE_TIEBREAK_POS_M,
+    saved_yaw_tol_rad: float = DEFAULT_SAVED_POSE_TIEBREAK_YAW_RAD,
 ) -> tuple[bool, str]:
     """Decide whether a scan-match candidate may override the current/saved AMCL pose.
 
     Strict invariants:
       - Candidate MUST be on a free cell and meet strict `score >= min_score` AND `margin >= min_margin`.
+      - When `candidate.score >= min_score` but `candidate.margin < min_margin` (e.g. rectangular room
+        symmetry), a verified saved pose agreeing within `saved_pos_tol_m` & `saved_yaw_tol_rad` breaks
+        the tie.
       - A weak match (e.g. 0.665 / 0.051) NEVER overrides any pose.
       - If the current pose already verifies (`current_on_free_cell` and `current_score >= verify_min_score`),
         an override is only allowed if the candidate beats `current_score` by at least `min_improvement`.
@@ -111,17 +125,39 @@ def evaluate_auto_localize_override(
     if not math.isfinite(candidate.score) or not math.isfinite(candidate.margin):
         return False, 'candidate_non_finite'
 
-    if candidate.score < min_score or candidate.margin < min_margin:
+    if candidate.score < min_score:
         return (
             False,
             'weak_match_kept_valid_pose' if current_valid else 'scan_match_below_gate',
         )
 
+    tie_broken = False
+    if candidate.margin < min_margin:
+        saved_valid = bool(
+            saved_pose is not None
+            and len(saved_pose) == 3
+            and all(math.isfinite(v) for v in saved_pose)
+            and saved_on_free_cell
+            and saved_score is not None
+            and math.isfinite(saved_score)
+            and saved_score >= verify_min_score
+        )
+        if saved_valid and saved_pose is not None:
+            pos_err = math.hypot(candidate.x - saved_pose[0], candidate.y - saved_pose[1])
+            yaw_err = abs(_angle_diff(candidate.yaw, saved_pose[2]))
+            if pos_err <= saved_pos_tol_m and yaw_err <= saved_yaw_tol_rad:
+                tie_broken = True
+        if not tie_broken:
+            return (
+                False,
+                'weak_match_kept_valid_pose' if current_valid else 'scan_match_below_gate',
+            )
+
     if current_valid and current_score is not None:
         if candidate.score < (current_score + min_improvement):
             return False, 'current_pose_already_valid'
 
-    return True, 'override_accepted'
+    return True, 'symmetry_tie_broken_by_saved_pose' if tie_broken else 'override_accepted'
 
 
 def verify_or_relocalize_pose(

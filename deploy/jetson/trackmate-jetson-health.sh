@@ -194,7 +194,7 @@ WIFI_IP_ONLY="$(ip -4 -o addr show dev "${WIFI_IF}" 2>/dev/null | awk '{print $4
 WIFI_IP_ONLY="${WIFI_IP_ONLY%%/*}"
 TS_IP_ONLY="$(ip -4 -o addr show dev tailscale0 2>/dev/null | awk '{print $4}' | head -n 1)"
 TS_IP_ONLY="${TS_IP_ONLY%%/*}"
-DDS_XML="/tmp/trackmate_fastdds_jetson.xml"
+DDS_XML="/home/johnk/aurora_ws/.trackmate_fastdds_jetson.xml"
 
 if [ ! -r "${DDS_XML}" ]; then
     fail "ANOMALY: Missing FastDDS runtime profile ${DDS_XML}"

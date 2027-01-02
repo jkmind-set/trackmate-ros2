@@ -8,12 +8,14 @@ from pathlib import Path
 import pytest
 
 from slam.fastdds_profile import (
+    DEFAULT_PI5_PROFILE_OUT,
     ETH_PLACEHOLDER,
     get_interface_ipv4,
     main as fastdds_cli_main,
     prepare_fastdds_profile,
     render_fastdds_profile,
 )
+from slam.health_diagnostics import DEFAULT_PI5_FASTDDS_XML
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PI5_XML = REPO_ROOT / "src" / "slam" / "config" / "fastdds_eth_only.xml"
@@ -178,3 +180,21 @@ def test_health_scripts_fastdds_flood_checks():
         assert "wlP1p1s0" in jet_text and "tailscale0" in jet_text
     if not found:
         pytest.skip("deploy/ health scripts not present in this environment")
+
+
+def test_fastdds_runtime_xml_not_in_tmp():
+    assert not DEFAULT_PI5_PROFILE_OUT.startswith("/tmp/")
+    assert not DEFAULT_PI5_FASTDDS_XML.startswith("/tmp/")
+    files_to_check = [
+        REPO_ROOT / "deploy" / "jetson" / "trackmate_aurora_launch.py",
+        REPO_ROOT / "deploy" / "jetson" / "trackmate_jetson_healthd.py",
+        PI5_HEALTH,
+        JETSON_HEALTH,
+        REPO_ROOT / "deploy" / "pi5" / "trackmate-house-nav.service",
+        REPO_ROOT / "src" / "slam" / "launch" / "house_nav.launch.py",
+    ]
+    for path in files_to_check:
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert "/tmp/trackmate_fastdds_" not in text, f"Found /tmp FastDDS XML path in {path}"
