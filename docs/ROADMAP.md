@@ -8,7 +8,7 @@
 
 - [x] **Core Platform & Chassis Bringup:** ROS 2 Humble inside `MentorPi` Docker on Raspberry Pi 5 (16 GB, 500 GB NVMe PCIe boot), STM32 controller (`/dev/rrc`), SCLiDAR (`/dev/ldlidar`), 5 GHz Wi-Fi (`SG`), Tailscale, SSH key-only hardening, bare-metal NVMe backup.
 - [x] **2D SLAM & Named-Room Nav2 (`house_nav.launch.py`):** Frozen whole-house map (`house.pgm`), 6 named rooms (`house_rooms.yaml`), tank-tuned DWB controller, instant LiDAR scan-match localization with charger-room prior, last-pose persistence.
-- [x] **Companion Interfaces:** Desk touchscreen **[rasp-display](https://github.com/jkmind-set/rasp-display)** (`trackmate_api :8090` with system metrics) and **[trackmate-app](https://github.com/jkmind-set/trackmate-app)** mobile PWA.
+- [x] **Companion Interfaces:** **[trackmate-app](https://github.com/jkmind-set/trackmate-app)** (Flutter Android APK + self-hosted Web UI served by `trackmate_api :8090`).
 - [x] **Onboard Voice, PTE & Chess ([trackmate-voice](https://github.com/jkmind-set/trackmate-voice)):** Host-side Pi 5 service with offline Silero VAD + Moonshine ASR wake (`$0` idle), Gemini 4 Live, PTE speaking drills, offline `python-chess` Arbitrator, and local Stockfish Opponent.
 - [x] **Safety Layers:** `cmd_vel_watchdog` (Layer 2 zero-on-drop), Pi-side low-battery auto-shutdown watchdog (`<= 15%` for 60 s + spoken 20%/17% warnings), tightened **`8200 mV` float-rail charging guard** (`charging_detector.py` + `POST /api/unplug` override), and reusable **`trackmate-show`** lights/buzzer/LiDAR CLI (`deploy/pi5/trackmate-show/`, lights-only default + auto-off).
 - [x] **Rumi Embodiment Steps 1–4:**

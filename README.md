@@ -16,16 +16,16 @@ This repository is the primary ROS 2 workspace (`/home/ubuntu/ros2_ws`) and mult
 ## Distributed Architecture
 
 ```text
-                       Home 5 GHz Wi-Fi / Tailscale
-      ┌──────────────────────────┬──────────────────────────┐
-      │                          │                          │
-┌─────▼────────────┐   ┌─────────▼─────────┐   ┌────────────▼────────────┐
-│  trackmate-app   │   │   rasp-display    │   │     trackmate-voice     │
-│ Android APK +    │   │ Desk Pi 5         │   │ Host service on Pi 5    │
-│ Self-hosted Web  │   │ 480×320 SPI kiosk │   │ WonderEcho Pro + Silero │
-│ (LAN & Tailscale)│   │ Face/Rooms/E-STOP │   │ VAD + Moonshine + LLM   │
-└─────┬────────────┘   └─────────┬─────────┘   └────────────┬────────────┘
-      └────────────── HTTP/JSON (RBAC Bearer auth) ─────────┘
+                 Home 5 GHz Wi-Fi / Tailscale
+      ┌───────────────────────┴───────────────────────┐
+      │                                               │
+┌─────▼────────────┐                       ┌──────────▼──────────────┐
+│  trackmate-app   │                       │     trackmate-voice     │
+│ Android APK +    │                       │ Host service on Pi 5    │
+│ Self-hosted Web  │                       │ WonderEcho Pro + Silero │
+│ (LAN & Tailscale)│                       │ VAD + Moonshine + LLM   │
+└─────┬────────────┘                       └──────────┬──────────────┘
+      └────────────── HTTP/JSON (RBAC Bearer auth) ───┘
                                  │
 ┌────────────────────────────────▼───────────────────────────────────────┐
 │ Control, Navigation & API Node — Raspberry Pi 5 (ROS 2 Humble Docker)  │
@@ -87,7 +87,7 @@ Full dual-compute wiring, power-rail specs, and stacked expansion-plate dimensio
 | **Battery & Power** | **Live:** single 7.4 V 2S 5000 mAh LiPo (`6.90–8.40 V`). **Planned (not installed yet):** 2S2P 7.4 V 10000 mAh main pack (8 A BMS) + separate 4S1P 14.8 V 5000 mAh Jetson pack + Waveshare UPS Module C (`deploy/jetson/ups-module-c/`). |
 | **Manipulator Arm (planned)** | **Yahboom DOFBOT SE** (not yet installed; integration/mock packages staged under `src/trackmate_arm_*` and safety veto spec in [docs/SAFETY_VETO_SPEC.md](docs/SAFETY_VETO_SPEC.md)). |
 | **Storage & Networking** | Pi 5: 500 GB NVMe; Jetson: 1 TB NVMe. 5 GHz Wi-Fi (`SG`), Tailscale, and dedicated **1 Gbps Ethernet** (`Pi 5 ↔ Jetson`). |
-| **Control Clients** | **[trackmate-app](https://github.com/jkmind-set/trackmate-app)** (Android APK + self-hosted Web UI on `:8090`), **[rasp-display](https://github.com/jkmind-set/rasp-display)** (480×320 desk touchscreen), gamepad, RViz2, SSH. |
+| **Control Clients** | **[trackmate-app](https://github.com/jkmind-set/trackmate-app)** (Android APK + self-hosted Web UI on `:8090`), gamepad, RViz2, SSH. |
 
 ---
 
@@ -214,7 +214,7 @@ trackmate-aurora-mode normal
 
 ## Ecosystem & Documentation
 
-- **Companion repositories:** [trackmate-app](https://github.com/jkmind-set/trackmate-app) (Flutter Android + Web) · [trackmate-voice](https://github.com/jkmind-set/trackmate-voice) (WonderEcho Pro + Gemini Live) · [rasp-display](https://github.com/jkmind-set/rasp-display) (480×320 desk touchscreen)
+- **Companion repositories:** [trackmate-app](https://github.com/jkmind-set/trackmate-app) (Flutter Android + Web) · [trackmate-voice](https://github.com/jkmind-set/trackmate-voice) (WonderEcho Pro + Gemini Live)
 - **Design docs:** [docs/HARDWARE.md](docs/HARDWARE.md) · [docs/SAFETY_VETO_SPEC.md](docs/SAFETY_VETO_SPEC.md) · [docs/ROADMAP.md](docs/ROADMAP.md) · [docs/FAILURE_LOG.md](docs/FAILURE_LOG.md)
 
 ### Roadmap Snapshot
@@ -224,7 +224,7 @@ trackmate-aurora-mode normal
 - [x] RBAC HTTP API (`:8090`), Master-auth camera proxy (`:8080` firewalled on `wlan0`), and self-hosted Flutter Web app
 - [x] Wi-Fi RF heatmap survey & floorplan overlay (BSSID-free API/PNG)
 - [x] Tightened `8200 mV` float-rail charging guard, `cmd_vel` watchdog, SQLite episodic memory, and idle-only 5 GHz auto-promotion
-- [x] Host-side voice ([trackmate-voice](https://github.com/jkmind-set/trackmate-voice)), desk display ([rasp-display](https://github.com/jkmind-set/rasp-display)), and Android/Web companion ([trackmate-app](https://github.com/jkmind-set/trackmate-app))
+- [x] Host-side voice ([trackmate-voice](https://github.com/jkmind-set/trackmate-voice)) and Android/Web companion ([trackmate-app](https://github.com/jkmind-set/trackmate-app))
 - [ ] Dual-pack power upgrade (2S2P main + 4S1P Jetson + Waveshare UPS Module C) & 3-plate expansion stack
 - [ ] On-device Jetson GPU perception / VLM models
 - [ ] **Yahboom DOFBOT SE** arm integration & `trackmate_safety` live drive/arm veto enforcement

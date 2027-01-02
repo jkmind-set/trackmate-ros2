@@ -3,8 +3,8 @@
 """
 Lightweight HTTP/JSON telemetry & control bridge for TrackMate (port 8090).
 
-Designed for companion displays such as rasp-display (480x320 SPI touchscreen)
-over Wi-Fi with zero extra pip dependencies beyond ROS 2 + Python stdlib.
+Designed for companion clients (trackmate-app Android APK & self-hosted Web UI)
+over Wi-Fi or Tailscale using ROS 2 + Python stdlib.
 
 Endpoints:
   GET  /api/health          -> liveness check
@@ -355,7 +355,7 @@ def render_map_png(map_yaml_path: str) -> tuple[bytes | None, dict[str, Any]]:
         'origin_y': float(origin[1]),
     }
 
-    # Dark theme palette matching rasp-display:
+    # Dark theme palette for map PNG:
     # Free floor -> #1d293d, Walls/occupied -> #7dd3fc, Unknown -> #090c12
     c_unknown = bytes((9, 12, 18))
     c_floor = bytes((30, 41, 59))
