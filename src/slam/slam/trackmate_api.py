@@ -114,7 +114,12 @@ try:
     )
     from slam.http_server_utils import (
         IdempotencyCache,
+        MAX_CONCURRENT_CAMERA_STREAMS,
         TrackMateThreadingHTTPServer,
+        parse_camera_quality,
+        proxy_camera_snapshot,
+        proxy_camera_stream,
+        sanitize_camera_topic,
         write_http_response,
     )
     from slam.wifi_heatmap_logger import (
@@ -190,7 +195,12 @@ except ImportError:  # pragma: no cover
     )
     from http_server_utils import (  # type: ignore
         IdempotencyCache,
+        MAX_CONCURRENT_CAMERA_STREAMS,
         TrackMateThreadingHTTPServer,
+        parse_camera_quality,
+        proxy_camera_snapshot,
+        proxy_camera_stream,
+        sanitize_camera_topic,
         write_http_response,
     )
     from wifi_heatmap_logger import (  # type: ignore
@@ -499,6 +509,7 @@ class TrackMateApiNode(Node):
         self._localize_cancel = threading.Event()
         self._auto_localize_triggered: bool = False
         self._pending_charger_localize: bool = False
+        self._camera_stream_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CAMERA_STREAMS)
 
         # ROS subscriptions
         self.create_subscription(UInt16, '/ros_robot_controller/battery', self._battery_cb, 10)
@@ -2444,6 +2455,34 @@ class TrackMateApiNode(Node):
                         self._send_json(decision.status_code, {'ok': False, 'error': decision.error})
                         return
                     self._send_json(200, node.get_full_health_payload())
+                elif path == '/api/camera/snapshot':
+                    decision = self._authorize_master()
+                    if not decision.allowed:
+                        self._send_json(decision.status_code, {'ok': False, 'error': decision.error})
+                        return
+                    topic = sanitize_camera_topic((query.get('topic') or [None])[0])
+                    if topic is None:
+                        self._send_json(400, {'ok': False, 'error': 'Invalid camera topic'})
+                        return
+                    self._headers_sent = True
+                    proxy_camera_snapshot(self, topic=topic)
+                elif path == '/api/camera/stream':
+                    decision = self._authorize_master()
+                    if not decision.allowed:
+                        self._send_json(decision.status_code, {'ok': False, 'error': decision.error})
+                        return
+                    topic = sanitize_camera_topic((query.get('topic') or [None])[0])
+                    if topic is None:
+                        self._send_json(400, {'ok': False, 'error': 'Invalid camera topic'})
+                        return
+                    quality = parse_camera_quality((query.get('quality') or [None])[0])
+                    self._headers_sent = True
+                    proxy_camera_stream(
+                        self,
+                        topic=topic,
+                        quality=quality,
+                        stream_semaphore=node._camera_stream_sem,
+                    )
                 elif path == '/api/status':
                     self._send_json(200, node.get_status_payload())
                 elif path == '/api/rooms':

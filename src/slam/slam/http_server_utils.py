@@ -11,6 +11,10 @@ Provides:
 from __future__ import annotations
 
 import copy
+import http.client
+import json
+import re
+import socket
 import threading
 import time
 from http.server import ThreadingHTTPServer
@@ -20,6 +24,11 @@ DEFAULT_REQUEST_QUEUE_SIZE = 64
 DEFAULT_IDEMPOTENCY_TTL_SEC = 30.0
 DEFAULT_IDEMPOTENCY_MAX_ENTRIES = 256
 MAX_IDEMPOTENCY_KEY_LEN = 128
+DEFAULT_CAMERA_TOPIC = '/ascamera/camera_publisher/rgb0/image'
+DEFAULT_CAMERA_UPSTREAM_HOST = '127.0.0.1'
+DEFAULT_CAMERA_UPSTREAM_PORT = 8080
+MAX_CONCURRENT_CAMERA_STREAMS = 4
+_CAMERA_TOPIC_RE = re.compile(r'^/[A-Za-z0-9_/-]+$')
 
 _CLIENT_DISCONNECT_ERRORS = (
     BrokenPipeError,
@@ -128,3 +137,131 @@ def write_http_response(
         return True
     except _CLIENT_DISCONNECT_ERRORS:
         return False
+
+
+def sanitize_camera_topic(raw: str | None) -> str | None:
+    """Validate a ROS image topic name for local web_video_server proxying."""
+    if raw is None:
+        return DEFAULT_CAMERA_TOPIC
+    topic = str(raw).strip()
+    if not topic:
+        return DEFAULT_CAMERA_TOPIC
+    if len(topic) > 160 or '..' in topic or not _CAMERA_TOPIC_RE.match(topic):
+        return None
+    return topic
+
+
+def parse_camera_quality(raw: str | None, default: int = 70) -> int:
+    """Parse MJPEG quality clamped to [10, 95]."""
+    if raw is None:
+        return default
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return default
+    return max(10, min(95, val))
+
+
+def _write_json_error(handler: Any, code: int, message: str) -> int:
+    body = json.dumps({'ok': False, 'error': message}).encode('utf-8')
+    write_http_response(handler, code, 'application/json', body, cache_control='no-store')
+    return code
+
+
+def proxy_camera_snapshot(
+    handler: Any,
+    *,
+    topic: str,
+    upstream_host: str = DEFAULT_CAMERA_UPSTREAM_HOST,
+    upstream_port: int = DEFAULT_CAMERA_UPSTREAM_PORT,
+    timeout: float = 4.0,
+) -> int:
+    """Proxy a single JPEG snapshot from loopback web_video_server to an authenticated caller."""
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=timeout)
+        conn.request('GET', f'/snapshot?topic={topic}')
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200 or not body:
+            return _write_json_error(handler, 502, f'Camera upstream HTTP {resp.status}')
+        content_type = resp.getheader('Content-Type') or 'image/jpeg'
+        write_http_response(handler, 200, content_type, body, cache_control='no-store')
+        return 200
+    except (TimeoutError, socket.timeout):
+        return _write_json_error(handler, 504, 'Camera snapshot timed out')
+    except (OSError, http.client.HTTPException):
+        return _write_json_error(handler, 502, 'Camera upstream unavailable')
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def proxy_camera_stream(
+    handler: Any,
+    *,
+    topic: str,
+    quality: int = 70,
+    upstream_host: str = DEFAULT_CAMERA_UPSTREAM_HOST,
+    upstream_port: int = DEFAULT_CAMERA_UPSTREAM_PORT,
+    timeout: float = 5.0,
+    stream_semaphore: threading.Semaphore | None = None,
+    chunk_size: int = 16384,
+) -> int:
+    """Proxy an MJPEG stream from loopback web_video_server with immediate chunk flushing."""
+    acquired = False
+    if stream_semaphore is not None:
+        acquired = stream_semaphore.acquire(blocking=False)
+        if not acquired:
+            return _write_json_error(handler, 503, 'Too many concurrent camera streams')
+
+    conn: http.client.HTTPConnection | None = None
+    headers_sent = False
+    try:
+        conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=timeout)
+        conn.request('GET', f'/stream?topic={topic}&type=mjpeg&quality={quality}')
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return _write_json_error(handler, 502, f'Camera upstream HTTP {resp.status}')
+
+        content_type = (
+            resp.getheader('Content-Type')
+            or 'multipart/x-mixed-replace;boundary=boundarydonotcross'
+        )
+        handler.close_connection = True
+        handler.send_response(200)
+        handler.send_header('Content-Type', content_type)
+        handler.send_header('Connection', 'close')
+        handler.send_header('Access-Control-Allow-Origin', '*')
+        handler.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
+        handler.send_header('X-Accel-Buffering', 'no')
+        handler.end_headers()
+        handler.wfile.flush()
+        headers_sent = True
+
+        while True:
+            chunk = resp.read1(chunk_size) if hasattr(resp, 'read1') else resp.read(chunk_size)
+            if not chunk:
+                break
+            handler.wfile.write(chunk)
+            handler.wfile.flush()
+        return 200
+    except _CLIENT_DISCONNECT_ERRORS:
+        if not headers_sent:
+            return _write_json_error(handler, 502, 'Camera upstream unavailable')
+        return 200
+    except http.client.HTTPException:
+        if not headers_sent:
+            return _write_json_error(handler, 502, 'Camera upstream unavailable')
+        return 200
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        if acquired and stream_semaphore is not None:
+            stream_semaphore.release()

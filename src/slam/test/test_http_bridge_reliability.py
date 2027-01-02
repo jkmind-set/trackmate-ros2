@@ -13,9 +13,14 @@ from pathlib import Path
 
 from slam.api_auth import ApiAuthPolicy, extract_token_from_headers
 from slam.http_server_utils import (
+    DEFAULT_CAMERA_TOPIC,
     DEFAULT_REQUEST_QUEUE_SIZE,
     IdempotencyCache,
     TrackMateThreadingHTTPServer,
+    parse_camera_quality,
+    proxy_camera_snapshot,
+    proxy_camera_stream,
+    sanitize_camera_topic,
     write_http_response,
 )
 
@@ -297,3 +302,143 @@ def test_get_status_payload_reads_system_metrics_outside_lock():
             assert not any(contains_read_system_metrics(inner) for inner in stmt.body), (
                 'read_system_metrics() must NOT be called inside with self._lock:'
             )
+
+
+def test_sanitize_camera_topic_and_quality():
+    assert sanitize_camera_topic(None) == DEFAULT_CAMERA_TOPIC
+    assert sanitize_camera_topic('') == DEFAULT_CAMERA_TOPIC
+    assert sanitize_camera_topic('/ascamera/camera_publisher/rgb0/image') == '/ascamera/camera_publisher/rgb0/image'
+    assert sanitize_camera_topic('/a/../b') is None
+    assert sanitize_camera_topic('/a?token=1') is None
+    assert sanitize_camera_topic('/a&b=2') is None
+    assert sanitize_camera_topic('no_leading_slash') is None
+    assert sanitize_camera_topic('/bad space') is None
+    assert parse_camera_quality(None) == 70
+    assert parse_camera_quality('5') == 10
+    assert parse_camera_quality('120') == 95
+    assert parse_camera_quality('not-a-number', default=65) == 65
+
+
+def test_camera_proxy_snapshot_and_stream_auth_and_limits():
+    upstream_closed = threading.Event()
+    jpeg_bytes = b'\xff\xd8\xff\xe0' + b'X' * 64 + b'\xff\xd9'
+
+    class MockUpstream(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path.startswith('/snapshot?topic='):
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/jpeg')
+                self.send_header('Content-Length', str(len(jpeg_bytes)))
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(jpeg_bytes)
+                self.wfile.flush()
+            elif self.path.startswith('/stream?topic='):
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header('Content-Type', 'multipart/x-mixed-replace;boundary=boundarydonotcross')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.flush()
+                frame = (
+                    b'--boundarydonotcross\r\nContent-Type: image/jpeg\r\n'
+                    b'Content-Length: ' + str(len(jpeg_bytes)).encode('ascii') + b'\r\n\r\n'
+                    + jpeg_bytes + b'\r\n'
+                )
+                try:
+                    for _ in range(5):
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                        time.sleep(0.02)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    upstream_closed.set()
+
+    upstream_srv, upstream_port = _start_test_server(MockUpstream)
+    policy = ApiAuthPolicy(master_token='master-key', guest_token='guest-key')
+    stream_sem = threading.BoundedSemaphore(1)
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+        timeout = 5.0
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            query = urllib.parse.parse_qs(parsed.query)
+            token = extract_token_from_headers(
+                authorization=self.headers.get('Authorization', ''),
+                x_trackmate_token=self.headers.get('X-TrackMate-Token', ''),
+            )
+            dec = policy.authorize_master(token)
+            if not dec.allowed:
+                body = json.dumps({'ok': False, 'error': dec.error}).encode('utf-8')
+                write_http_response(self, dec.status_code, 'application/json', body, cache_control='no-store')
+                return
+            topic = sanitize_camera_topic((query.get('topic') or [None])[0])
+            if topic is None:
+                write_http_response(self, 400, 'application/json', b'{"ok":false,"error":"Invalid camera topic"}')
+                return
+            if parsed.path == '/api/camera/snapshot':
+                proxy_camera_snapshot(self, topic=topic, upstream_port=upstream_port)
+            elif parsed.path == '/api/camera/stream':
+                proxy_camera_stream(
+                    self,
+                    topic=topic,
+                    quality=parse_camera_quality((query.get('quality') or [None])[0]),
+                    upstream_port=upstream_port,
+                    stream_semaphore=stream_sem,
+                )
+
+    proxy_srv, proxy_port = _start_test_server(ProxyHandler)
+    try:
+        def get_raw(path: str, token: str | None = None):
+            c = http.client.HTTPConnection('127.0.0.1', proxy_port, timeout=3.0)
+            hdrs = {'Authorization': f'Bearer {token}'} if token else {}
+            c.request('GET', path, headers=hdrs)
+            r = c.getresponse()
+            data = r.read()
+            headers = {k.lower(): v for k, v in r.getheaders()}
+            c.close()
+            return r.status, headers, data
+
+        # Snapshot auth checks
+        assert get_raw('/api/camera/snapshot')[0] == 401
+        assert get_raw('/api/camera/snapshot', 'guest-key')[0] == 403
+        st, hdrs, body = get_raw('/api/camera/snapshot', 'master-key')
+        assert st == 200
+        assert hdrs['content-type'] == 'image/jpeg'
+        assert hdrs['access-control-allow-origin'] == '*'
+        assert hdrs['cache-control'] == 'no-store'
+        assert body == jpeg_bytes
+
+        # Invalid topic rejected
+        assert get_raw('/api/camera/snapshot?topic=/a/../b', 'master-key')[0] == 400
+
+        # Stream works and closes upstream cleanly
+        st_s, hdrs_s, body_s = get_raw('/api/camera/stream', 'master-key')
+        assert st_s == 200
+        assert 'multipart/x-mixed-replace' in hdrs_s['content-type']
+        assert hdrs_s['access-control-allow-origin'] == '*'
+        assert body_s.count(b'--boundarydonotcross') == 5
+        assert upstream_closed.wait(timeout=1.0)
+
+        # Semaphore exhausted -> 503
+        assert stream_sem.acquire(blocking=False) is True
+        try:
+            assert get_raw('/api/camera/stream', 'master-key')[0] == 503
+        finally:
+            stream_sem.release()
+    finally:
+        proxy_srv.shutdown()
+        proxy_srv.server_close()
+        upstream_srv.shutdown()
+        upstream_srv.server_close()
