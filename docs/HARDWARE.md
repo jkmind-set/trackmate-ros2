@@ -63,7 +63,7 @@ TrackMate uses a strict **single-boss / isolated-coprocessor** split so heavy GP
 
 | Structure | Dimensions | Mounting & Clearance Notes |
 | --- | --- | --- |
-| **TrackMate Chassis Top Deck** | **`100 × 200 mm`** | Base MentorPi suspended tracked aluminum deck (`278 × 195 × 182 mm` overall chassis) |
+| **TrackMate Chassis Top Deck** | **`100 × 200 mm`** | Base MentorPi rigid tracked aluminum deck with compliant rubber tracks (`278 × 195 × 182 mm` overall chassis) |
 | **Plate 1 *(planned)*** | **`148 × 228 mm`** | Raised **`~60 mm`** above the `100 × 200 mm` chassis deck on standoffs |
 | **Plate 2 *(planned)*** | **`148 × 228 mm`** | Raised **`~50 mm`** above Plate 1 on standoffs |
 | **Plate 3 *(planned)*** | **`148 × 228 mm`** | Planned top tier of the **3-plate stack** supporting the future manipulator arm on top |

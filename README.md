@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/chassis-MentorPi_tracked-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue)
 
-This repository is the primary ROS 2 workspace (`/home/ubuntu/ros2_ws`) and multi-host deployment suite for **TrackMate** — built around a **Hiwonder MentorPi (Suspended Tracked Chassis / Depth Camera Edition)** expanded into a distributed two-compute platform with dedicated transport isolation, RBAC-authenticated HTTP APIs, a self-hosted Flutter Web control UI, autonomous 2D SLAM/Nav2 navigation, Wi-Fi RF heatmap mapping, and episodic SQLite memory.
+This repository is the primary ROS 2 workspace (`/home/ubuntu/ros2_ws`) and multi-host deployment suite for **TrackMate** — built around a **Hiwonder MentorPi (Tracked Chassis / Depth Camera Edition)** expanded into a distributed two-compute platform with dedicated transport isolation, RBAC-authenticated HTTP APIs, a self-hosted Flutter Web control UI, autonomous 2D SLAM/Nav2 navigation, Wi-Fi RF heatmap mapping, and episodic SQLite memory.
 
 **Honest status framing:** Live today are distributed multi-node compute, isolated Ethernet DDS streaming, probabilistic localization/SLAM/Nav2 autonomy, safety & charging guards, voice tool-calling (via companion repo), and authenticated Web/Android control. On-device GPU perception/VLM models and the onboard manipulator arm are next-stage layers built onto this live foundation.
 
@@ -80,7 +80,7 @@ Full dual-compute wiring, power-rail specs, and stacked expansion-plate dimensio
 | **Control Host (Pi 5)** | Raspberry Pi 5 (arm64, 16 GB RAM, Raspberry Pi OS Bookworm, NVMe-first boot, hostname `trackmate`). Runs `MentorPi` Docker container with Nav2, AMCL, LiDAR, drive STM32, guards, HTTP API/Web UI, voice, and overall safety veto. |
 | **AI & Vision Node (Jetson)** | **NVIDIA Jetson Orin Nano Super** (`trackmate-jetson`, L4T R39.2.2 / JetPack 7.2, Ubuntu 24.04 headless, `MAXN_SUPER`, **ROS 2 Jazzy native**, 1 TB NVMe). Owns Aurora 930 Pro (**USB 3**) and future GPU perception & MoveIt arm motion. |
 | **Robot Controller** | RRCLite STM32 (`/dev/rrc`) — closed-loop PID motor drive, encoders, IMU, buzzer, RGB LEDs, and battery telemetry. |
-| **Chassis & Motors** | Suspended tracked chassis (`278 × 195 × 182 mm`, 1.88 kg net), Hall-coded DC geared motors with AB-phase incremental encoders; planned 3-plate stacked expansion deck. |
+| **Chassis & Motors** | Rigid tracked chassis with compliant rubber tracks (`278 × 195 × 182 mm`, 1.88 kg net), Hall-coded DC geared motors with AB-phase incremental encoders; planned 3-plate stacked expansion deck. |
 | **Depth Camera** | Aurora 930 Pro RGB/IR/depth (`DEPTH_CAMERA_TYPE=aurora`, live on Jetson USB 3 remapped to `/ascamera/camera_publisher/*`, with local Pi 5 USB fallback via `trackmate-aurora-mode demo`). |
 | **2D LiDAR** | SCLiDAR (`M1CT_D2` / `LIDAR_TYPE=sclidar`, `/dev/ldlidar`) — 360° scan at ~10 Hz on `/scan_raw`. |
 | **Voice / Audio** | WonderEcho Pro USB module (`/dev/wonderecho` + ALSA), driven by host-side [trackmate-voice](https://github.com/jkmind-set/trackmate-voice). |
