@@ -1,0 +1,10 @@
+[Unit]
+Description=Promote TrackMate wlan0 from 2.4 GHz fallback to preferred 5 GHz profile
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/trackmate-wifi-5g-prefer
+StandardOutput=journal
+StandardError=journal

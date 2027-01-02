@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically promote TrackMate wlan0 to preferred 5 GHz Wi-Fi profile
+
+[Timer]
+OnBootSec=25s
+OnUnitActiveSec=120s
+AccuracySec=15s
+Unit=trackmate-wifi-5g-prefer.service
+
+[Install]
+WantedBy=timers.target

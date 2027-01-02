@@ -198,3 +198,14 @@ def test_fastdds_runtime_xml_not_in_tmp():
             continue
         text = path.read_text(encoding="utf-8")
         assert "/tmp/trackmate_fastdds_" not in text, f"Found /tmp FastDDS XML path in {path}"
+
+
+def test_wifi_5g_prefer_script_syntax_and_sec_clean():
+    script = REPO_ROOT / "deploy" / "pi5" / "trackmate-wifi-5g-prefer.sh"
+    if not script.exists():
+        pytest.skip("deploy/pi5/trackmate-wifi-5g-prefer.sh not present in this environment")
+    res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert res.returncode == 0, f"bash -n failed for {script}: {res.stderr}"
+    text = script.read_text(encoding="utf-8")
+    assert not PRIVATE_IPV4_RE.search(text), "Unexpected private IPv4 literal in 5 GHz prefer script"
+    assert "moving" in text and "band" in text and "4900" in text
