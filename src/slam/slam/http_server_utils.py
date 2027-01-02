@@ -13,10 +13,13 @@ from __future__ import annotations
 import copy
 import http.client
 import json
+import mimetypes
+import os
 import re
 import socket
 import threading
 import time
+import urllib.parse
 from http.server import ThreadingHTTPServer
 from typing import Any, Callable
 
@@ -28,7 +31,31 @@ DEFAULT_CAMERA_TOPIC = '/ascamera/camera_publisher/rgb0/image'
 DEFAULT_CAMERA_UPSTREAM_HOST = '127.0.0.1'
 DEFAULT_CAMERA_UPSTREAM_PORT = 8080
 MAX_CONCURRENT_CAMERA_STREAMS = 4
+DEFAULT_WEB_APP_DIR = '/home/ubuntu/.trackmate_webapp'
 _CAMERA_TOPIC_RE = re.compile(r'^/[A-Za-z0-9_/-]+$')
+_NO_CACHE_WEB_FILES = frozenset({
+    'index.html',
+    'flutter_bootstrap.js',
+    'flutter_service_worker.js',
+    'version.json',
+})
+_EXTRA_MIME_TYPES = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'application/javascript',
+    '.mjs': 'application/javascript',
+    '.json': 'application/json',
+    '.css': 'text/css; charset=utf-8',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.svg': 'image/svg+xml',
+    '.ico': 'image/x-icon',
+    '.wasm': 'application/wasm',
+    '.otf': 'font/otf',
+    '.ttf': 'font/ttf',
+    '.woff': 'font/woff',
+    '.woff2': 'font/woff2',
+}
 
 _CLIENT_DISCONNECT_ERRORS = (
     BrokenPipeError,
@@ -265,3 +292,51 @@ def proxy_camera_stream(
                 pass
         if acquired and stream_semaphore is not None:
             stream_semaphore.release()
+
+
+def serve_static_webapp(handler: Any, web_root: str, request_path: str) -> bool:
+    """Serve a traversal-safe static file from `web_root` for non-`/api/*` GET requests."""
+    if not web_root or not os.path.isdir(web_root):
+        return False
+    decoded = urllib.parse.unquote(request_path or '/')
+    if '\x00' in decoded or decoded == '/api' or decoded.startswith('/api/'):
+        return False
+    rel = decoded.lstrip('/')
+    if not rel:
+        rel = 'index.html'
+    parts = [p for p in rel.split('/') if p]
+    if any(p == '..' for p in parts):
+        return False
+    if parts and parts[0] == 'api':
+        return False
+
+    real_root = os.path.realpath(web_root)
+    target = os.path.realpath(os.path.join(real_root, *parts))
+    if target != real_root and not target.startswith(real_root + os.sep):
+        return False
+    if os.path.isdir(target):
+        target = os.path.realpath(os.path.join(target, 'index.html'))
+        if target != real_root and not target.startswith(real_root + os.sep):
+            return False
+    if not os.path.isfile(target):
+        return False
+
+    try:
+        with open(target, 'rb') as fh:
+            data = fh.read()
+    except OSError:
+        return False
+
+    ext = os.path.splitext(target)[1].lower()
+    mime = _EXTRA_MIME_TYPES.get(ext)
+    if mime is None:
+        guessed, _ = mimetypes.guess_type(target)
+        mime = guessed or 'application/octet-stream'
+    cache_control = (
+        'no-cache'
+        if os.path.basename(target) in _NO_CACHE_WEB_FILES
+        else 'public, max-age=3600'
+    )
+    handler._headers_sent = True
+    write_http_response(handler, 200, mime, data, cache_control=cache_control)
+    return True

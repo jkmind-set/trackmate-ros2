@@ -113,6 +113,7 @@ try:
         run_live_flood_probe,
     )
     from slam.http_server_utils import (
+        DEFAULT_WEB_APP_DIR,
         IdempotencyCache,
         MAX_CONCURRENT_CAMERA_STREAMS,
         TrackMateThreadingHTTPServer,
@@ -120,6 +121,7 @@ try:
         proxy_camera_snapshot,
         proxy_camera_stream,
         sanitize_camera_topic,
+        serve_static_webapp,
         write_http_response,
     )
     from slam.wifi_heatmap_logger import (
@@ -194,6 +196,7 @@ except ImportError:  # pragma: no cover
         run_live_flood_probe,
     )
     from http_server_utils import (  # type: ignore
+        DEFAULT_WEB_APP_DIR,
         IdempotencyCache,
         MAX_CONCURRENT_CAMERA_STREAMS,
         TrackMateThreadingHTTPServer,
@@ -201,6 +204,7 @@ except ImportError:  # pragma: no cover
         proxy_camera_snapshot,
         proxy_camera_stream,
         sanitize_camera_topic,
+        serve_static_webapp,
         write_http_response,
     )
     from wifi_heatmap_logger import (  # type: ignore
@@ -406,6 +410,7 @@ class TrackMateApiNode(Node):
         self.declare_parameter('wifi_iface', DEFAULT_WIFI_IFACE)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
+        self.declare_parameter('web_app_dir', DEFAULT_WEB_APP_DIR)
 
         self.port = int(self.get_parameter('port').value)
         self.bind_host = str(self.get_parameter('bind_host').value)
@@ -419,6 +424,7 @@ class TrackMateApiNode(Node):
         self.charger_room_radius_m = float(self.get_parameter('charger_room_radius_m').value)
         self.charger_min_scan_match_score = float(self.get_parameter('charger_min_scan_match_score').value)
         self.auto_localize_batt_wait_sec = float(self.get_parameter('auto_localize_batt_wait_sec').value)
+        self.web_app_dir = str(self.get_parameter('web_app_dir').value).strip()
         self.api_token = str(self.get_parameter('api_token').value).strip()
         token_file = str(self.get_parameter('api_token_file').value).strip()
         if not self.api_token and token_file:
@@ -2543,6 +2549,13 @@ class TrackMateApiNode(Node):
                     else:
                         self._send_json(404, {'ok': False, 'error': 'No Wi-Fi survey samples available'})
                 else:
+                    if (
+                        path != '/api'
+                        and not path.startswith('/api/')
+                        and node.web_app_dir
+                        and serve_static_webapp(self, node.web_app_dir, parsed_url.path)
+                    ):
+                        return
                     self._send_json(404, {'ok': False, 'error': f'Not found: {path}'})
 
             def do_POST(self) -> None:
@@ -2746,6 +2759,13 @@ class TrackMateApiNode(Node):
                         )
                         self._send_json(code, payload)
                 else:
+                    if (
+                        path != '/api'
+                        and not path.startswith('/api/')
+                        and node.web_app_dir
+                        and serve_static_webapp(self, node.web_app_dir, parsed_url.path)
+                    ):
+                        return
                     self._send_json(404, {'ok': False, 'error': f'Not found: {path}'})
 
         return TrackMateThreadingHTTPServer((self.bind_host, self.port), Handler)

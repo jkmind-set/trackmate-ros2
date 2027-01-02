@@ -21,6 +21,7 @@ from slam.http_server_utils import (
     proxy_camera_snapshot,
     proxy_camera_stream,
     sanitize_camera_topic,
+    serve_static_webapp,
     write_http_response,
 )
 
@@ -442,3 +443,68 @@ def test_camera_proxy_snapshot_and_stream_auth_and_limits():
         proxy_srv.server_close()
         upstream_srv.shutdown()
         upstream_srv.server_close()
+
+
+def test_serve_static_webapp_mime_cache_and_traversal(tmp_path: Path):
+    web_root = tmp_path / 'webapp'
+    web_root.mkdir()
+    (web_root / 'index.html').write_text('<!doctype html><title>TrackMate</title>', encoding='utf-8')
+    (web_root / 'main.dart.js').write_text('console.log("ok");', encoding='utf-8')
+    outside_secret = tmp_path / 'secret.txt'
+    outside_secret.write_text('DO_NOT_SERVE', encoding='utf-8')
+    (web_root / 'escape.txt').symlink_to(outside_secret)
+
+    class StaticHandler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip('/')
+            if (
+                path != '/api'
+                and not path.startswith('/api/')
+                and serve_static_webapp(self, str(web_root), parsed.path)
+            ):
+                return
+            write_http_response(
+                self,
+                404,
+                'application/json',
+                json.dumps({'ok': False, 'error': f'Not found: {path}'}).encode('utf-8'),
+            )
+
+    srv, port = _start_test_server(StaticHandler)
+    try:
+        def fetch(req_path: str):
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=3.0)
+            c.request('GET', req_path)
+            r = c.getresponse()
+            data = r.read()
+            hdrs = {k.lower(): v for k, v in r.getheaders()}
+            c.close()
+            return r.status, hdrs, data
+
+        st, hdrs, body = fetch('/')
+        assert st == 200
+        assert 'text/html' in hdrs['content-type']
+        assert hdrs['cache-control'] == 'no-cache'
+        assert b'<title>TrackMate</title>' in body
+
+        st, hdrs, body = fetch('/main.dart.js')
+        assert st == 200
+        assert hdrs['content-type'] == 'application/javascript'
+        assert hdrs['cache-control'] == 'public, max-age=3600'
+        assert b'console.log' in body
+
+        # Traversal & symlink escape MUST be rejected with 404 JSON
+        for bad_path in ('/../secret.txt', '/%2e%2e/secret.txt', '/escape.txt', '/api/nope'):
+            st, hdrs, body = fetch(bad_path)
+            assert st == 404, f'Expected 404 for {bad_path}, got {st}'
+            assert 'application/json' in hdrs['content-type']
+            assert b'DO_NOT_SERVE' not in body
+    finally:
+        srv.shutdown()
+        srv.server_close()
